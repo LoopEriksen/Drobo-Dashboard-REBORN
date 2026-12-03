@@ -87,9 +87,12 @@ function Check([string]$Label, [bool]$Cond, [string]$Extra = '') {
     }
 }
 
+# Each heading carries the clock time, so a run that stalls shows which
+# section it stalled in and for how long (2026-12-03: one ran into the
+# job's time limit and left no way to tell).
 function Section([string]$Title) {
     Write-Host ''
-    Write-Host "-- $Title --" -ForegroundColor Cyan
+    Write-Host "-- $Title -- ($(Get-Date -Format 'HH:mm:ss'))" -ForegroundColor Cyan
 }
 
 # A clean uninstall removes every FILE. Windows may briefly hold a just-

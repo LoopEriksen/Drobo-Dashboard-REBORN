@@ -1812,6 +1812,20 @@ choice and on at most 8 private or self-assigned adapters -- never on
 loopback, CGNAT (Tailscale's range among others) or a public address. The
 code was right; the words are corrected.
 
+**The first push, 2026-12-03.** Style, lint, the guard and every test
+suite passed on the pushed head (31 of 31 Python suites, the Windows
+app's 271 checks), but the installer job's lifecycle test, which had
+taken three to four minutes on every earlier run, was still running
+when the job hit its 45-minute limit. Nothing of it could be read: the
+test's output goes to a file that the step prints only when the test
+ends, the runner was stopped first, and GitHub kept no log of the job
+at all. Reading the test and the change found no wait without a bound
+that the change reaches (the installed agent runs the simulated
+driver, which has no network search), so instead of guessing, the
+workflow was made to leave a log: the test step got its own 20-minute
+limit, a step after it prints the file when the test did not finish,
+and each section heading carries the time.
+
 ## The principles that emerged
 
 None of these were written down first. Each was learned.

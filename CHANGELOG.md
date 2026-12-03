@@ -140,6 +140,15 @@ released. Every push to this repository carries this file.
   are still to come: they need a Windows PC. (2026-11-08)
 
 ### Fixed
+- **A hung installer lifecycle test now leaves a log.** On 2026-12-03 the
+  lifecycle test of the network-search change ran into the installer
+  job's 45-minute limit. The test writes its output to a file that is
+  printed only when it ends, so the runner was stopped with nothing
+  printed, and no log of that job could be read. The test step now has
+  its own 20-minute limit; a later step prints whatever the test wrote
+  when it did not finish by itself, and the logs are still uploaded. Each
+  section heading in the test's output now carries the time, so a stall
+  shows where it happened and for how long. (2026-12-03)
 - **`allowed_subnets` applies before the sweep connects.** It used to be
   checked only after the sweep had connected to the whole /24. This
   affects SDK callers only, since the agent has no such setting.

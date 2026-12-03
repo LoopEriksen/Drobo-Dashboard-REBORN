@@ -163,7 +163,14 @@ jobs:
           mv "$msi" windows/dist/upgrade-test/
 
       - name: Run the lifecycle test (install, launch, uninstall, upgrade)
+        id: lifecycle
         shell: bash
+        # Well inside the job's 45 minutes, so a hung test still leaves
+        # time for the steps below to print its log and upload it. On
+        # 2026-12-03 the test ran into the job's own limit instead, the
+        # runner was stopped with the test's output still in the file
+        # and not yet printed, and no log of that job could be read.
+        timeout-minutes: 20
         env:
           MSI_NAME: ${{ steps.version.outputs.msi_name }}
           UPGRADE_MSI_NAME: ${{ steps.version.outputs.upgrade_msi_name }}
@@ -177,6 +184,7 @@ jobs:
             -UpgradeMsiPath "windows/dist/upgrade-test/$UPGRADE_MSI_NAME" \
             > "$log" 2>&1 || rc=$?
           cat "$log"
+          : > windows/dist/installer-test.printed
 
           result=$(grep -E '^(ALL PASS \(|[0-9]+ FAILURES \(of )' "$log" | tail -1 | tr -d '\r')
           licence=$(grep -E '^  (PASS|FAIL)  LICENSE present in the install folder' "$log" | tr -d '\r')
@@ -206,6 +214,24 @@ jobs:
             "  PASS  "*) ;;
             *) echo "::error::The LICENSE check did not pass."; exit 1 ;;
           esac
+
+      # For a test that did not finish by itself (its timeout, or a
+      # cancel). The step above prints the log when the test ends and
+      # leaves a marker saying so, so a test that ended, passed or
+      # failed, is not printed twice.
+      - name: Print the lifecycle log of a test that did not finish
+        if: always() && steps.lifecycle.outcome != 'success'
+        shell: bash
+        run: |
+          log=windows/dist/installer-test.log
+          if [ -f windows/dist/installer-test.printed ]; then
+            echo "The lifecycle step printed its log above."
+          elif [ -f "$log" ]; then
+            echo "== the lifecycle test's log, as far as it got =="
+            cat "$log"
+          else
+            echo "No lifecycle log was written."
+          fi
 
       - name: SHA-256 of the release MSI
         shell: bash
