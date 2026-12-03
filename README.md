@@ -186,7 +186,8 @@ No IP address to type. The app lists the Drobos the agent can find, with their
 name, model and firmware, and you click the one you want. It remembers your
 choice and opens straight to it next time. The agent looks at the addresses it
 already knows, then asks the network (mDNS), and then searches this PC's own
-networks -- read-only, private addresses only. While it cannot find the
+networks -- read-only, private addresses only (plus self-assigned
+169.254.x.x neighbours when the PC itself has one). While it cannot find the
 Drobo, it repeats that search about every 10 minutes, on whatever network the
 PC is on. On a laptop that joins networks you do not own, switch it off: set
 `"discovery_sweep": false` in the `"drobo"` block of the agent's

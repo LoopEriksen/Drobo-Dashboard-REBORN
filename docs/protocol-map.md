@@ -543,13 +543,15 @@ one is set; its own mDNS browse for `_nasd._tcp`, asked on every private
 adapter three times within the 3-second window, with a listener for answers
 sent to the multicast group on the first browse and then at most once every
 ten minutes (on Windows it shares UDP 5353 with the PC's own mDNS service);
-and then a search of this PC's own networks --
-the devices in its ARP table, the /24 of the adapter that routes outward,
-the /24s of other private adapters with devices on them, and, only when a
-person asks from the app's picker, the rest of a wider network whose mask was
-measured. That search touches only private (RFC 1918) addresses, never this
-PC's own, at most 1024 in one run, 64 at once, and does to each exactly what a
-poll does: connect to TCP 5000 and read the greeting, writing nothing. It is
+and then a search of this PC's own networks -- the devices in its ARP table,
+the /24 of the adapter that routes outward, the /24s of other private adapters
+with devices on them, and, only when a person asks from the app's picker, the
+rest of a wider network whose mask was measured. That search touches private
+(RFC 1918) addresses, plus self-assigned 169.254.x.x neighbours from the ARP
+table only when this PC itself has a self-assigned address (never swept), never
+this PC's own, at most 1024 in one run, 64 at once, and does to each exactly
+what a poll does: connect to TCP 5000 and read the greeting, writing nothing.
+It is
 on by default (`"discovery_sweep": false` turns it off; so do `0` and the
 words `"false"`, `"0"`, `"no"` and `"off"`, while a missing line or `null`
 leaves it on), runs on its own thread at the first miss, then at most every

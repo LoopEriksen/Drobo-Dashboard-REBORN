@@ -18,8 +18,10 @@ released. Every push to this repository carries this file.
   PC already knows of (its ARP table), the /24 of the adapter that routes
   outward, the /24s of other private adapters with devices on them, and,
   only when the app's picker asks, the rest of a wider network whose mask
-  was read from the PC. It touches only private (RFC 1918) addresses,
-  never this PC's own, at most 1024 addresses and 15 seconds per run, 64
+  was read from the PC. It touches private (RFC 1918) addresses, plus
+  self-assigned 169.254.x.x neighbours from the ARP table only when this
+  PC itself has a self-assigned address (those are never swept), never
+  this PC's own, at most 1024 addresses and 15 seconds per run, 64
   probes at once, with a 1-second connect and a 3-second wait for the
   greeting, and writes nothing: each probe connects to port 5000 and reads
   what the Drobo pushes, as a reading does, and a test now fails if a
@@ -444,7 +446,9 @@ released. Every push to this repository carries this file.
   to 351. (2026-11-06)
 
 ### Changed
-- **mDNS asks on every adapter, three times within its 3-second window.**
+- **mDNS asks on the OS's own choice and on every private or
+  self-assigned adapter (up to 8), three times within its 3-second
+  window.**
   The old browse sent one question from one socket and let Windows choose
   the adapter, so a VPN, Hyper-V, WSL, VirtualBox or Docker adapter could
   take it, and one lost packet meant nothing was found. On the first

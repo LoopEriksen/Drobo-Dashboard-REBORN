@@ -94,9 +94,10 @@ answer, then opens the app.
   choice by the Drobo's permanent serial, so when your router hands the Drobo
   a new address, the agent looks for it again and recognises it by that
   serial.
-- When the quick search finds nothing, the list can take up to about half a
-  minute to fill: the agent looks at the addresses it knows, then by name,
-  then asks the network (mDNS) on every adapter, and then searches this PC's
+- When the quick search finds nothing, the list can take up to about 40
+  seconds to fill: the agent looks at the addresses it knows, then by name,
+  then asks the network (mDNS) on the adapter Windows picks and on every
+  private or self-assigned adapter (up to 8), and then searches this PC's
   own networks. All of it only reads: it connects to the Drobo's status port
   and reads what the Drobo sends, and never changes anything. The first time,
   Windows may ask whether Python may use the network: allow **Private**
@@ -120,7 +121,8 @@ answer, then opens the app.
   `"discovery_sweep": false` as above.
 - In your report, say which way it found your Drobo, not its address: the
   agent window shows a line starting `[drobo5n] discovered`, and the word
-  after `via` in it (`mdns`, `sweep`, `neighbour` or `manual`) is the way.
+  after `via` in it (`mdns`, `sweep`, `neighbour`, `manual`, `hostname` or
+  `last-known`) is the way.
   Leave out the rest of that line, which names your Drobo, its address and
   its serial. If there is a line starting `[drobo5n] network search`, say
   how long it took and whether it found the Drobo, again without the

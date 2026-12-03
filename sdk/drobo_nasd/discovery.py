@@ -24,8 +24,10 @@ stops at the first step where the Drobo answers:
        adapter that routes outward, the /24s of other private adapters
        with devices on them, and -- only when a person asks -- the rest
        of a wider network whose mask was measured. Private addresses
-       only (RFC 1918), never this PC's own, at most 1024 a search, and
-       nothing but a connection and the greeting the Drobo pushes.
+       (RFC 1918), plus self-assigned 169.254.x.x neighbours only when
+       this PC holds a self-assigned address (never swept), never this
+       PC's own, at most 1024 a search, and nothing but a connection and
+       the greeting the Drobo pushes.
 
 Until 2026-12-02 the order was mDNS, hostname, last-known address, then
 an opt-in sweep of the /24, and every step was gathered before any was
@@ -1254,9 +1256,11 @@ def _may_probe(address: str, link_local_adapters: list[Adapter]) -> bool:
 #
 # What it does to each address is what every poll does to the Drobo:
 # connect to port 5000 and read the greeting nasd pushes. Nothing is
-# ever written, no login is made, and only private addresses are
-# touched. Built 2026-12-02 and tested against loopback fakes; not yet
-# run on a real network.
+# ever written, no login is made, and only private (RFC 1918)
+# addresses are touched, plus self-assigned 169.254.x.x neighbours when
+# this PC itself holds a self-assigned address (_may_probe); those are
+# never swept. Built 2026-12-02 and tested against loopback fakes; not
+# yet run on a real network.
 # ---------------------------------------------------------------------------
 
 

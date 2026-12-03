@@ -80,18 +80,21 @@ first ran no monitoring at all.
 **How it looks for the Drobo** (since 2026-12-02). Every poll that cannot
 find it tries, in this order, the addresses it knows (any typed in the app
 or saved in `config.json`, then any its network search found, then the last
-one that worked), the `hostname` if one is set, and mDNS, asked on every
-network adapter. When none of those finds it, the agent also searches this
-PC's own networks, on its own thread so the dashboard is never held up: the
+one that worked), the `hostname` if one is set, and mDNS, asked on the
+adapter the OS picks and on every private or self-assigned adapter (up to
+8). When none of those finds it, the agent also searches this PC's own
+networks, on its own thread so the dashboard is never held up: the
 devices this PC already knows of, then the rest of its own network (a /24),
 then other private networks of this PC's that have devices on them, and only
 when you open the app's picker, the rest of a wider network. That search
 runs at the first miss, then at most every ten minutes while the Drobo is
 missing -- a minute after the last one if the Drobo was found and lost again,
 unless a search right after a loss found it nowhere new, as with a link that
-keeps dropping. It touches only private addresses, never more than 1024 in
-one run, and does to each exactly what a reading does to the Drobo: it
-connects to port 5000 and reads what is sent, writing nothing. It is on by
+keeps dropping. It touches only private addresses (and self-assigned
+169.254.x.x neighbours when this PC itself has a self-assigned address),
+never more than 1024 in one run, and does to each exactly what a reading
+does to the Drobo: it connects to port 5000 and reads what is sent, writing
+nothing. It is on by
 default; set `"discovery_sweep": false` in the `"drobo"` block on a laptop
 that joins networks you do not own, where those connection attempts could
 look like a port scan. A fixed `"host"` does not switch it off: when that

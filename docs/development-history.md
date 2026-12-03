@@ -1708,23 +1708,26 @@ nothing has been found:
 1. The addresses the agent already knows (saved, last-known, a fixed
    `"host"`), then the hostname, before mDNS. The hostname used to come
    after mDNS, and an address that answers no longer waits 3 s.
-2. mDNS, now asked on every IPv4 adapter, three times within the 3 s
-   window, and on the first browse (then at most once every ten minutes)
-   also listening for answers sent to the multicast group. The question is
-   the same read-only one.
+2. mDNS, now asked on the OS's own choice of adapter and on every private or
+   self-assigned adapter (up to 8), three times within the 3 s window, and
+   on the first browse (then at most once every ten minutes) also listening
+   for answers sent to the multicast group. The question is the same
+   read-only one.
 3. The devices this PC already knows of: its ARP table.
 4. The /24 of the adapter that routes outward.
 5. The /24s of other private adapters with devices on them.
 6. Only when a person asks from the app's picker: the rest of a wider
    network whose mask was read from the PC.
 
-Its caps: private (RFC 1918) addresses only, never this PC's own, with
-`allowed_subnets` applied before anything connects; at most 1024 addresses
-and 15 s per run; 64 probes at once, a 1 s connect and a 3 s wait for the
-greeting; and each probe does exactly what a reading does -- connects to
-port 5000 and reads what the Drobo pushes, writing nothing. No command
-channel, no login, no new write and no gate change. It runs at the first
-miss, then at most every ten minutes while the Drobo is missing; after the
+Its caps: private (RFC 1918) addresses, plus self-assigned 169.254.x.x
+neighbours from the ARP table only when this PC itself has a self-assigned
+address (never swept), never this PC's own, with `allowed_subnets` applied
+before anything connects; at most 1024 addresses and 15 s per run; 64 probes
+at once, a 1 s connect and a 3 s wait for the greeting; and each probe does
+exactly what a reading does -- connects to port 5000 and reads what the
+Drobo pushes, writing nothing. No command channel, no login, no new write
+and no gate change. It runs at the first miss, then at most every ten
+minutes while the Drobo is missing; after the
 Drobo was found and lost, the next run may come 60 s after the last, until
 a run right after a loss finds it nowhere new. `discovery_sweep` keeps its
 name and is now on by default; a person's explicit false still switches
@@ -1799,6 +1802,15 @@ search finds, so on a network you do not own it could pair with someone
 else's -- pick your own once at home, or set `discovery_sweep` to false;
 and only false, 0, "false", "0", "no" and "off" switch that off, while a
 missing line or null leaves it on.
+
+**Found in the records review, before release.** The records said the
+search touches RFC 1918 addresses only, when the neighbours step also
+connects to self-assigned 169.254.x.x neighbours from the ARP table while
+this PC itself holds a self-assigned address (that network is never
+swept); and that mDNS asks on every adapter, when it asks on the OS's own
+choice and on at most 8 private or self-assigned adapters -- never on
+loopback, CGNAT (Tailscale's range among others) or a public address. The
+code was right; the words are corrected.
 
 ## The principles that emerged
 

@@ -55,7 +55,7 @@ Git ignores the recordings saved in `docs/captures/`. Do not force one in.
 
 | File | What it does | Talks to a real Drobo? | Still needed? |
 |---|---|---|---|
-| [`drobo_probe.py`](drobo_probe.py) | Finds Drobos on the network and lists which ports they answer on. Its `mdns` asks once, on the adapter Windows picks; since 2026-12-02 the agent asks on every adapter and then searches this PC's own networks, so an empty `mdns` here does not mean the agent cannot find the Drobo | Yes | Yes |
+| [`drobo_probe.py`](drobo_probe.py) | Finds Drobos on the network and lists which ports they answer on. Its `mdns` asks once, on the adapter Windows picks; since 2026-12-02 the agent also asks on every private or self-assigned adapter (up to 8) and then searches this PC's own networks, so an empty `mdns` here does not mean the agent cannot find the Drobo | Yes | Yes |
 | [`access_codes.py`](access_codes.py) | Reads each share's permission numbers, so you can see which number changes when you change a permission in the original Dashboard | Yes | Yes (an open task for testers) |
 | [`nasd_sweep.py`](nasd_sweep.py) | Sends a fixed list of safe questions and records which ones the Drobo answers. Ran 2026-07-26 | Yes | Yes (the two sweeps below reuse its code) |
 | [`sweep_remainder.py`](sweep_remainder.py) | Second sweep: seven commands the first one did not try. Ran 2026-07-27 | Yes | No (finished) |

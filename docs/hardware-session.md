@@ -204,8 +204,11 @@ anything. Leave the app open from part E.
 
 Read-only: the agent connects to the Drobo's status port and reads what it
 sends, asks the network (mDNS), and if that finds nothing, connects to the
-addresses of this PC's own network the same way. It changes nothing, and it
-leaves your real `config.json` alone.
+addresses of this PC's own network the same way. Once it has found the
+Drobo, the one reading it takes also makes the agent's usual read-only
+queries on the command channel (temperature and uptime, the event log), as
+every reading does. It changes nothing, and it leaves your real
+`config.json` alone.
 
 1. In the command window, type:
 
