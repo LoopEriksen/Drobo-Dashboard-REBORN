@@ -103,13 +103,17 @@ Starts a real agent on port 7431 of this PC (a fixed port, so run one copy
 of the tests at a time), exercises every endpoint, checks the answers, and
 stops the agent again. Then, on port 7432, it starts the real Drobo driver
 with discovery made to find nothing, and checks the agent still serves and
-raises the "cannot reach" alert, and that `--once` says why it took no
-reading, and that `POST /api/drobo/select` watches the Drobo picked and
+raises the "cannot reach" alert while its search of this PC's own networks
+runs, and that `--once` says why it took no reading or waits for that
+search and reads the Drobo it found, and that the picker's
+`/api/discover` runs that search and lists what it found, and that
+`POST /api/drobo/select` watches the Drobo picked and
 refuses the rest, and that a change made against the Drobo watched before
 a switch is refused with nothing sent. Last, it starts a second agent on a
 port a simulated agent already holds, and on one a bare socket holds, and
-checks the sentence each closes with; no Drobo is contacted. 421 checks as
-of 2026-11-21 (the number grows with
+checks the sentence each closes with; no Drobo is contacted, and the
+search of this PC's networks is replaced by a stand-in, so no network is
+either. 431 checks as of 2026-12-02 (the number grows with
 the API; to count it yourself in PowerShell:
 `(py tests\test_agent.py | Select-String -SimpleMatch "  PASS ").Count`, or in
 Git Bash: `py tests/test_agent.py | grep -c "  PASS "`), no hardware needed.
@@ -131,8 +135,10 @@ needs real hardware.
 ## Two drivers: fake data for testing, real data for the actual Drobo
 
 `Drobo5NDriver` is real and works against real hardware — it reads the status
-greeting the device pushes on TCP 5000, discovers the device by mDNS when its
-address changes, and tops up chassis temperature/uptime from the command
+greeting the device pushes on TCP 5000, looks for the device again when its
+address changes (by an address it knows, mDNS, or a search of this PC's own
+networks; only finding it at an address it was given has been seen on real
+hardware so far), and tops up chassis temperature/uptime from the command
 channel on TCP 5001. `config.json` uses `"driver": "drobo5n"` unless you
 change it, and every layer above it (API, alerts, notifications, both apps)
 runs on the real array, nothing further to build.

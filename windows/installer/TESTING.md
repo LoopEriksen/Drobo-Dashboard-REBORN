@@ -91,8 +91,41 @@ answer, then opens the app.
   can take up to about 20 seconds while the agent looks for your Drobo; the
   launcher waits for it before it opens the app.
 - The first time, pick your Drobo from the list it finds. It remembers your
-  choice by the Drobo's permanent serial, so it still finds it after your
-  router hands it a new address.
+  choice by the Drobo's permanent serial, so when your router hands the Drobo
+  a new address, the agent looks for it again and recognises it by that
+  serial.
+- When the quick search finds nothing, the list can take up to about half a
+  minute to fill: the agent looks at the addresses it knows, then by name,
+  then asks the network (mDNS) on every adapter, and then searches this PC's
+  own networks. All of it only reads: it connects to the Drobo's status port
+  and reads what the Drobo sends, and never changes anything. The first time,
+  Windows may ask whether Python may use the network: allow **Private**
+  networks only, never Public.
+- While the agent cannot find your Drobo, it repeats that search of this
+  PC's own networks about every 10 minutes for as long as it runs, and can
+  search sooner right after it loses a Drobo it was reading. It does that on
+  whatever network the PC is on. On a laptop that joins networks you do not
+  own -- at work, in a hotel or a cafe -- those connections reach other
+  people's machines and can look like a port scan, so switch the search off
+  there: close the agent window, set `"discovery_sweep": false` in the
+  `"drobo"` block of `%LOCALAPPDATA%\DroboDashboardReborn\config.json`, and
+  start the app again. Closing the agent window stops it too, along with
+  everything else the agent does. Only `false` or `0`, or the words
+  `"false"`, `"0"`, `"no"` or `"off"`, switch the search off; a missing
+  line or `null` leaves it on.
+- An agent that has never been paired -- no Drobo picked in the app, no
+  serial saved -- adopts the first Drobo the search finds. On a network you
+  do not own it could pair with someone else's Drobo and make its usual
+  read-only logins to it. Pick your own Drobo once at home first, or set
+  `"discovery_sweep": false` as above.
+- In your report, say which way it found your Drobo, not its address: the
+  agent window shows a line starting `[drobo5n] discovered`, and the word
+  after `via` in it (`mdns`, `sweep`, `neighbour` or `manual`) is the way.
+  Leave out the rest of that line, which names your Drobo, its address and
+  its serial. If there is a line starting `[drobo5n] network search`, say
+  how long it took and whether it found the Drobo, again without the
+  addresses. Finding a Drobo with no address typed has not yet been seen
+  working on a real network, so those lines are worth a lot.
 - The agent generates a private access token on first run and keeps it in
   `%LOCALAPPDATA%\DroboDashboardReborn\config.json`. The app picks it up
   automatically. If the browser dashboard asks for a token, that file is
@@ -102,16 +135,20 @@ answer, then opens the app.
 
 ### If it does not find your Drobo
 
-If the app shows no Drobo, disconnect any VPN on this PC and press Refresh.
-The Windows firewall may also be blocking the search's replies to Python,
+If the app shows no Drobo, disconnect any VPN on this PC, wait half a minute
+(the agent answers Refresh with its last search for 30 seconds), then press
+Refresh, and give it up to about 40 seconds more while it searches this
+PC's own networks.
+The Windows firewall may also be blocking the mDNS replies to Python,
 for example if a first-run firewall prompt was closed with Cancel: in
 Windows Security, open Firewall & network protection, then Allow an app
 through firewall, press Change settings, and tick **Private**, never Public,
 for the Python in `C:\Program Files\Drobo Dashboard REBORN\python\` (if it
 is not listed, "Allow another app..." adds its `python.exe`). Typing the
 Drobo's address, as below, skips the search altogether.
-If it still finds none, press "Add one in Settings", type the Drobo's IP
-address in the ADDRESS box, press Add, then press "Connect →" on its row. The
+If it still finds none, find the Drobo's IP address in your router's list of
+connected devices, press "Add one in Settings", type that address in the
+ADDRESS box, press Add, then press "Connect →" on its row. The
 agent checks that a Drobo answers at that address and watches it from then
 on. It remembers the choice in
 `%LOCALAPPDATA%\DroboDashboardReborn\config.json`. If Connect cannot use the

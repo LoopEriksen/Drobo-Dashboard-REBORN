@@ -37,6 +37,13 @@ DEFAULTS: dict = {
         # its own config.mock.json.
         "driver": "drobo5n",
         "host": "auto",
+        # On by default since 2026-12-02: when the quick search (the
+        # addresses the agent knows, the hostname, mDNS) finds nothing,
+        # the agent also searches this PC's own private networks --
+        # read-only, a connection to port 5000 and the greeting the
+        # Drobo pushes. false switches it off, on a laptop that joins
+        # networks you do not own, for one.
+        "discovery_sweep": True,
         "username": "",
         "password": "",
     },

@@ -7,6 +7,33 @@ released. Every push to this repository carries this file.
 ## Unreleased
 
 ### Added
+- **The agent searches this PC's own networks when nothing else finds the
+  Drobo.** On the maintainer's own PC, with a fresh clone and no address
+  saved, the agent found no Drobo by mDNS, and the records showed that
+  mDNS had never been seen to find a real Drobo: it was built from the
+  firmware's `/etc/avahi/services/nasd.service` and tested only against
+  simulated replies, and every run on real hardware had the Drobo's
+  address saved. The maintainer approved a search that looks "in the most
+  common ways first then scale up". Its steps, in order: the devices this
+  PC already knows of (its ARP table), the /24 of the adapter that routes
+  outward, the /24s of other private adapters with devices on them, and,
+  only when the app's picker asks, the rest of a wider network whose mask
+  was read from the PC. It touches only private (RFC 1918) addresses,
+  never this PC's own, at most 1024 addresses and 15 seconds per run, 64
+  probes at once, with a 1-second connect and a 3-second wait for the
+  greeting, and writes nothing: each probe connects to port 5000 and reads
+  what the Drobo pushes, as a reading does, and a test now fails if a
+  probe writes a byte. The picker's reply can list two runs together, so
+  its counts can add up to more than 1024. It runs at the first miss, then
+  at most every 10 minutes for as long as the Drobo is missing, on
+  whatever network the PC is on. After the Drobo was found and lost again,
+  the next run may come 60 seconds after the last one, until a run right
+  after a loss finds it nowhere new; a Drobo that keeps dropping off at
+  its own address is then searched for every 10 minutes, not every
+  minute. A fixed `"host"` that stops answering is looked for the same
+  way, this search included; `"discovery_sweep": false` keeps the agent to
+  the addresses it knows, the hostname and mDNS. What it finds is kept in
+  memory only. It has not yet run on a real network. (2026-12-02)
 - **A private way to report.** A new `SECURITY.md` says how to report
   something that should not be public -- a security problem, or
   diagnostics a tester cannot redact -- through the repository's
@@ -111,6 +138,16 @@ released. Every push to this repository carries this file.
   are still to come: they need a Windows PC. (2026-11-08)
 
 ### Fixed
+- **`allowed_subnets` applies before the sweep connects.** It used to be
+  checked only after the sweep had connected to the whole /24. This
+  affects SDK callers only, since the agent has no such setting.
+  (2026-12-02)
+- **The sweep never touches a public address**, and with no network it no
+  longer sweeps 127.0.0.0/24. A non-private range is refused before any
+  socket opens. (2026-12-02)
+- **"Could not find the Drobo" says what really happened.** It lists the
+  steps in the order they run, says what the network search did, and no
+  longer names a hostname that is not set. (2026-12-02)
 - **The Windows app's messages can be selected and copied.** Every
   status, result and error line a tester might quote -- the picker's
   status, search error and manual-add result; the line under the device
@@ -407,6 +444,65 @@ released. Every push to this repository carries this file.
   to 351. (2026-11-06)
 
 ### Changed
+- **mDNS asks on every adapter, three times within its 3-second window.**
+  The old browse sent one question from one socket and let Windows choose
+  the adapter, so a VPN, Hyper-V, WSL, VirtualBox or Docker adapter could
+  take it, and one lost packet meant nothing was found. On the first
+  browse, and then at most once every 10 minutes, it also listens for
+  answers sent to the multicast group; on Windows that listener shares UDP
+  5353 with the PC's own mDNS service, so it is not opened on every poll.
+  The question is the same read-only one. Windows may show its firewall
+  prompt for Python at the first search; allow Private only.
+  (2026-12-02)
+- **Known addresses, then the hostname, are tried before mDNS.** The
+  hostname used to come after mDNS. A typed or saved address that answers
+  no longer waits 3 seconds. (2026-12-02)
+- **`discovery_sweep` is on by default.** On a laptop that joins networks
+  you do not own (work, a hotel, a cafe), set it to false in the
+  `"drobo"` block of `config.json`
+  (`%LOCALAPPDATA%\DroboDashboardReborn\config.json` for an installed copy)
+  and start again, or close the agent window: on those networks the
+  search's connections reach other people's machines and can look like a
+  port scan. An agent that has never been paired (no Drobo picked in the
+  app, no serial saved) adopts the first Drobo the search finds, so on a
+  network you do not own it could pair with someone else's Drobo and make
+  its usual read-only logins to it; pick your own Drobo once at home, or
+  set `discovery_sweep` to false. Only `false` or `0`, or the words
+  `"false"`, `"0"`, `"no"` or `"off"` in any case, switch it off; a
+  missing line or `null` leaves it on. A `config.json` copied from the old
+  example says false, which keeps the search off; set it to true or remove
+  the line. `TESTING.md` and the README say so. (2026-12-02)
+- **The app's picker waits up to 45 seconds**, and its caption says the
+  agent may check this PC's networks, which can take up to about 40
+  seconds. The picker's search can now find a Drobo where mDNS did not, so
+  the app's start-up reconnect to the Drobo chosen before can save its
+  address, as it already does when mDNS finds it. (2026-12-02)
+- **Wait half a minute before pressing Refresh.** `TESTING.md` and the
+  README say so, because the agent answers a Refresh with its last search
+  for 30 seconds. (2026-12-02)
+- **The agent window says which way found the Drobo.** The
+  `discovered ... via` line also appears when a poll finds the Drobo at a
+  new address, and each network search prints one line on stderr.
+  (2026-12-02)
+- **The "cannot reach" advice** says the firewall can block the mDNS
+  replies, and points to the router's list of connected devices for the
+  Drobo's address. `--once` no longer promises a later search or reading,
+  since it ends. (2026-12-02)
+- **For SDK scripts:** `sweep_subnet` keeps its signature but reads each
+  greeting instead of only connecting, refuses non-private ranges without
+  opening a socket, caps at 1024 addresses and 64 threads, and returns []
+  when there is no route. `resolve` tries known addresses before mDNS and
+  takes `found_candidates`. `discover_mdns` opens its group listener at
+  most once every 10 minutes per process
+  (`MDNS_LISTENER_INTERVAL_SECONDS`). The private `_gather_candidates` is
+  gone; `search_networks` is new. `/api/discover` has a new
+  `network_search` key. (2026-12-02)
+- **The records no longer call discovery Complete.** `docs/capabilities.md`
+  graded all of discovery Complete, which was never true of mDNS. Finding
+  the Drobo at an address it is given, checked by its serial, stays
+  Complete; finding it with no address given (mDNS, the hostname, the
+  network search) is Built, unverified, there and in `ROADMAP.md`.
+  (2026-12-02)
 - **The Tester report form asks what was changed, and blank issues are
   off.** The form now asks whether the app found the Drobo (by itself,
   only after the address was typed, or not at all), what was changed on

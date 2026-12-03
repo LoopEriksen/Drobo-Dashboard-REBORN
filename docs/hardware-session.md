@@ -25,6 +25,7 @@ run.
 | D | **Deleting a Drobo user** |
 | E | **Deleting a share** from this app, which has never been sent to a device at all |
 | F | **Blinking the lights with 900**, the value the original Dashboard was recorded sending on 2026-07-25. This project has only ever sent nothing or 15, and on this unit neither lit anything. If the lights blink at 900, the unit is seconds, and this app's default can change from 15 to 900 |
+| G | **Finding the Drobo with no address saved** (added 2026-12-02). Every run on this unit so far had its address saved; mDNS has never been seen to find it, and the search of this PC's own networks has never run on a real network. Read-only |
 
 Nothing here is guessed at the Drobo. Every write in parts B and D is the
 original Dashboard doing its normal job. The writes in A and E are this app's
@@ -199,6 +200,36 @@ anything. Leave the app open from part E.
 5. Change nothing in the app because of what you saw. If 900 blinks, the
    default changes in the code after you report back.
 
+## G. Find the Drobo with no address saved
+
+Read-only: the agent connects to the Drobo's status port and reads what it
+sends, asks the network (mDNS), and if that finds nothing, connects to the
+addresses of this PC's own network the same way. It changes nothing, and it
+leaves your real `config.json` alone.
+
+1. In the command window, type:
+
+   ```
+   py agent\run_agent.py --once --config "%TEMP%\drobo-fresh.json"
+   ```
+
+   Type the quotes too: the folder `%TEMP%` stands for has a space in it
+   when your Windows user name does. That config file does not exist yet,
+   so the agent starts with no address saved, as a fresh install does. It
+   takes up to about half a minute.
+2. Write down the word after `via` in the line starting `[drobo5n]
+   discovered` (`mdns`, `neighbour`, `sweep`...), and the line starting
+   `[drobo5n] network search` if there is one. If it says `no reading taken`
+   instead, copy those lines. If Windows asked whether Python may use the
+   network, write that down too, with what you chose (Private only, never
+   Public).
+3. If this PC normally runs a VPN, connect it and run step 1 once more.
+4. Delete the throwaway file, quotes included:
+
+   ```
+   del "%TEMP%\drobo-fresh.json"
+   ```
+
 ## What to send back
 
 Keep these out of public issues, because they name your shares:
@@ -212,6 +243,9 @@ Keep these out of public issues, because they name your shares:
 - **E:** the colour and exact words of the delete.
 - **F:** what the lights did at 900, what the command printed, and, if you
   pressed Stop, whether they stopped.
+- **G:** the word after `via`, the network search line if there was one, or
+  the `no reading taken` lines -- with and without the VPN, if you ran both --
+  and whether Windows asked if Python may use the network.
 
 Send the decoded output, not the capture files. Those stay on this PC.
 

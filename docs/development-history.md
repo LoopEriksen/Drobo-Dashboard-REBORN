@@ -1681,6 +1681,125 @@ the launcher itself, which was read twice for syntax and is left to a
 Windows PC; and whether the firewall was the cause at all, which only
 another run on that PC can show.
 
+## Finding the Drobo, honestly (2026-12-02)
+
+**12-02.** On 11-25 the maintainer's own Windows PC, with a fresh clone and
+no address saved in `agent/config.json`, found no Drobo: "Could not find
+the Drobo automatically (tried mDNS) ... mDNS, hostname, and last-known IP
+all came up empty (subnet sweep not enabled)". Reading the records for why
+showed something worse than one failed search. mDNS discovery had never
+been confirmed finding a real Drobo. It was built from the 5N firmware's
+`/etc/avahi/services/nasd.service` (`_nasd._tcp` on port 5000) and tested
+only against simulated replies, and every run on real hardware had had the
+Drobo's address saved. Yet `capabilities.md` graded all of discovery
+Complete -- mDNS, the hostname and the sweep with it -- and the roadmap
+listed it among the things proven on the real 5N. The browse itself was
+fragile: one legacy-unicast question from one unbound socket, with the
+adapter left to Windows, so a VPN, Hyper-V, WSL, VirtualBox or Docker
+adapter could swallow it, and one lost packet meant nothing at all.
+
+Three changes were proposed: a sturdier mDNS search, the address check
+switched on when nothing else finds the Drobo, and an honest record. The
+maintainer approved them in these words: "yes go ahead with all three
+except for the search, look in the most common ways first then scale up."
+So the search became a ladder rather than a sweep, widening only while
+nothing has been found:
+
+1. The addresses the agent already knows (saved, last-known, a fixed
+   `"host"`), then the hostname, before mDNS. The hostname used to come
+   after mDNS, and an address that answers no longer waits 3 s.
+2. mDNS, now asked on every IPv4 adapter, three times within the 3 s
+   window, and on the first browse (then at most once every ten minutes)
+   also listening for answers sent to the multicast group. The question is
+   the same read-only one.
+3. The devices this PC already knows of: its ARP table.
+4. The /24 of the adapter that routes outward.
+5. The /24s of other private adapters with devices on them.
+6. Only when a person asks from the app's picker: the rest of a wider
+   network whose mask was read from the PC.
+
+Its caps: private (RFC 1918) addresses only, never this PC's own, with
+`allowed_subnets` applied before anything connects; at most 1024 addresses
+and 15 s per run; 64 probes at once, a 1 s connect and a 3 s wait for the
+greeting; and each probe does exactly what a reading does -- connects to
+port 5000 and reads what the Drobo pushes, writing nothing. No command
+channel, no login, no new write and no gate change. It runs at the first
+miss, then at most every ten minutes while the Drobo is missing; after the
+Drobo was found and lost, the next run may come 60 s after the last, until
+a run right after a loss finds it nowhere new. `discovery_sweep` keeps its
+name and is now on by default; a person's explicit false still switches
+the network search off. What it finds is kept in memory only.
+
+**What was proven here, offline.** `test_discovery.py` went from 59 checks
+to 136, `test_drivers.py` from 92 to 147 and `test_agent.py` from 421 to
+431; the other 28 suites are unchanged, and 30 of 31 pass, `test_backup`'s
+two robocopy-only checks failing as before. Live, in a loopback-only
+namespace with no config file and a fake Drobo on 127.0.0.42 that only the
+network search could reach, a fresh agent behaved as designed: the
+start-up browse opened the group listener and found nothing in 3.00 s; the
+search took 0.04 s (1 neighbour, then 252 addresses of 127.0.0.0/24) and
+saw the fake; the next poll's browse asked without the listener; the poll
+at +16.06 s checked the serial and read the Drobo "via sweep"; 3
+connections reached port 5000 with 0 bytes written on each; and
+`config.json` kept no address. `--once` exited 0 in 3.1 s, and `--once`
+with no Drobo exited 1 in 6.1 s, saying only that the search found no
+Drobo. Two shims made that possible and are part of the result: loopback
+counted as private, and one fake ARP neighbour.
+
+**What was not proven.** A real network. Whether a 5N answers `_nasd._tcp`
+at all; whether the group listener, which on Windows shares UDP 5353 with
+the DNS Client or Bonjour, takes replies meant for them; whether resetting
+`IP_MULTICAST_IF` with 0.0.0.0 works on Windows; the firewall prompt; the
+search on a real LAN, with VPN or Hyper-V adapters, and how an intrusion
+detector sees it; and the loopback checks on the Windows CI runner, which
+print SKIP if 127.0.0.2 cannot be bound. So the records now separate what
+a real Drobo has shown -- finding it at an address it is given, pinned by
+its serial, Complete -- from finding it with no address given, which is
+Built, unverified.
+
+**Wrong turns.** Discovery graded Complete was the first. Two docstrings
+claimed what nobody had seen -- "observed live: real units do advertise
+both at once" and "as the 5N does" -- and are corrected.
+
+**Found during the work.** The not-found list could claim it had tried
+addresses the search had found while that poll was handed none, because a
+search can finish mid-poll. A stderr line from a background thread could
+split a buffered "  PASS" line, so one run counted 133 checks instead of
+134.
+
+**Found in the first review, before release.** The wide-network step
+listed a network address by address without looking at its deadline: with
+narrow `allowed_subnets` a /12 took 11 s and left the allowed addresses
+untried, and a public /8 took 68 s; now 0.05 s and 0.3 s. A Drobo that
+flapped was searched for every minute -- 60 searches an hour, up to 1024
+connections each; now 7 an hour. `--once` promised a later search and
+reading it never makes. The testers' docs said the "discovered" line ends
+"via ...", when it goes on to the Drobo's name and serial, and part G's
+`%TEMP%` path was unquoted. Three behaviours had no test; each is now
+pinned by a check shown to fail when its line is removed. And
+`test_drivers.py` had a race: a search thread from an earlier section
+could land in a later section's count.
+
+**Found in the second review, before release.** No test proved that a
+probe writes nothing: a write added before the read passed every suite,
+because the probe still read the greeting. The loopback fakes now count
+bytes, and two checks fail on such a write. The mDNS listener held UDP
+5353 for 3 s in every 10 while the Drobo was missing; it now opens on the
+first browse, then at most once every ten minutes. The testers' guide did
+not say that the search repeats every ten minutes on whatever network the
+PC is on, or how to switch it off. A Refresh within 30 s of the last
+search was answered from the cache, and the guides now say to wait.
+`agent/README.md` gave `test_agent.py`'s count as 430; it is 431.
+
+At integration the words were tightened without changing logic: a start
+with no address saved searches for up to about 20 seconds, not "a few";
+the picker's honest worst case is up to about 40 seconds (its client still
+waits 45); an agent that has never been paired adopts the first Drobo the
+search finds, so on a network you do not own it could pair with someone
+else's -- pick your own once at home, or set `discovery_sweep` to false;
+and only false, 0, "false", "0", "no" and "off" switch that off, while a
+missing line or null leaves it on.
+
 ## The principles that emerged
 
 None of these were written down first. Each was learned.
@@ -1721,7 +1840,13 @@ against simulated discovery; give the remaining command-channel reads the
 whole-frame deadline the settings reads already have; one elevated install
 of the fallback scripts into the real Program Files; record the original
 Dashboard creating and deleting a user, which user management now waits on;
-decide whether the email backend should check the mail server's certificate
+start the agent once on a real network with no address saved, and once more
+with a VPN connected, which finding the Drobo with no address given waits
+on; look in the private 2026-07-25 capture for UDP 5353 from the Drobo,
+which needs no device; capture UDP 5353 while the agent searches, to see
+whether its listener takes replies meant for Windows' own mDNS; decide
+whether a first start that only the network search can find should hold
+its "cannot reach" alert while the search runs; decide whether the email backend should check the mail server's certificate
 (found 2026-11-02, while adding port 465) and whether a reply naming an XML
 encoding Python does not know should be answered rather than drop the
 connection (found 2026-11-05, in review), the two faults left in the

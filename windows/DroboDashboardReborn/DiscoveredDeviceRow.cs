@@ -5,7 +5,8 @@ namespace DroboDashboardReborn;
 
 /// <summary>
 /// One Drobo shown on the landing page's device-picker list -- found by the
-/// agent's /api/discover (mDNS or "in use"), confirmed at a manually-added
+/// agent's /api/discover (mDNS, "in use", or since 2026-12-02 the agent's
+/// search of this PC's own networks), confirmed at a manually-added
 /// address the agent was asked to check directly, or a manually-added address
 /// that did not answer this pass (see DroboSettings.ManualDevice).
 ///

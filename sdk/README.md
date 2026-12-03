@@ -31,7 +31,7 @@ for d in snap.drives:
 | | |
 |---|---|
 | **Status** | Identity, firmware, per-bay drive health, capacity, volumes, pack health |
-| **Discovery** | Find a Drobo by mDNS and confirm it by hardware serial, not IP |
+| **Discovery** | Find a Drobo by an address it knows, mDNS, or a search of this PC's own networks, and confirm it by hardware serial, not IP. Finding it at a given address is confirmed on real hardware; mDNS has not yet been seen to find a real Drobo, and the network search has not yet run on a real network |
 | **Configuration** | Network settings, shares and their permissions, admin account |
 | **Sensors** | Chassis temperature, uptime, throughput and IOPS |
 | **Software** | DroboApps installed on the device |

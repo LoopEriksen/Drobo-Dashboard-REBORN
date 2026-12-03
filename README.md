@@ -182,18 +182,38 @@ And beyond the device itself:
 
 ### It finds your Drobo
 
-No IP address to type. The app lists the Drobos it can see on your network, with
-their name, model and firmware, and you click the one you want. It remembers
-your choice and opens straight to it next time.
+No IP address to type. The app lists the Drobos the agent can find, with their
+name, model and firmware, and you click the one you want. It remembers your
+choice and opens straight to it next time. The agent looks at the addresses it
+already knows, then asks the network (mDNS), and then searches this PC's own
+networks -- read-only, private addresses only. While it cannot find the
+Drobo, it repeats that search about every 10 minutes, on whatever network the
+PC is on. On a laptop that joins networks you do not own, switch it off: set
+`"discovery_sweep": false` in the `"drobo"` block of the agent's
+`config.json` (`%LOCALAPPDATA%\DroboDashboardReborn\config.json` for an
+installed copy, `agent/config.json` from source) and start it again, or
+close the agent window. Only `false` or `0`, or the words `"false"`, `"0"`,
+`"no"` or `"off"`, switch it off; a missing line or `null` leaves it on.
+An agent that has never been paired (no Drobo picked in the app, no serial
+saved) adopts the first Drobo the search finds, so on a network you do not
+own it could pair with someone else's Drobo and make its usual read-only
+logins to it: pick your own Drobo once at home, or set `"discovery_sweep"`
+to false. So far every run on real hardware had the Drobo's
+address saved: finding it with no address given is built and tested
+offline, and not yet seen working on a real network.
 
 It remembers by the Drobo's **permanent hardware serial**, not its IP address —
-so if your router hands the Drobo a different address, it still recognises it.
+so if your router hands the Drobo a different address, the agent looks for it
+again and recognises it by that serial.
 Every candidate is confirmed against that serial before it's trusted, so
 something else answering on the same address can never be silently accepted.
 
-If it finds nothing, disconnect any VPN on the PC and press Refresh; if it
-still finds nothing, type the Drobo's address (the app's "Add one in
-Settings", or the browser dashboard's "Find the Drobo" box).
+If it finds nothing, disconnect any VPN on the PC, wait half a minute (the
+agent answers Refresh with its last search for 30 seconds), and press Refresh;
+the new search can take up to about 40 seconds. If it still finds nothing,
+type the Drobo's address in the app's "Add one in Settings" or the browser
+dashboard's "Find the Drobo" box. Your router's list of connected devices
+shows that address.
 `POST /api/drobo/select` points the agent at a Drobo by address. It reads that
 address's status greeting and checks its serial before changing anything,
 and it sends nothing that changes the Drobo. Every change either app sends

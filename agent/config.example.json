@@ -8,13 +8,13 @@
     "history_length": 8640
   },
   "drobo": {
-    "_comment": "'drobo5n' talks to a real Drobo, and is what the agent puts in the config.json it creates on its first run; 'mock' runs the built-in simulator, which is what THIS example file is set to, so a copy of it starts against the simulator until you change the line below. host can be a static IP ('10.0.0.50'), 'auto' (or left blank) to find the device automatically -- no static IP/DHCP reservation needed -- or a mix: set 'hostname' to a known mDNS name like 'MyDrobo.local' as a second way to relocate it. expected_esa_id pins auto-discovery to one physical device (its permanent hardware serial -- printed in the agent log on first successful connect, so you can paste it in); leave it blank for first-run pairing. manual_discovery_ips are addresses you know, tried BEFORE the mDNS browse -- use these when your network filters multicast (many corporate LANs, guest SSIDs and some consumer routers do), which is when browsing returns nothing however long it listens; they say where to look, never what to trust, so identity checks still apply in full. discovery_sweep opts into a bounded subnet scan as a last resort if mDNS is blocked on your network; it's off by default because it's the slowest option.",
+    "_comment": "'drobo5n' talks to a real Drobo, and is what the agent puts in the config.json it creates on its first run; 'mock' runs the built-in simulator, which is what THIS example file is set to, so a copy of it starts against the simulator until you change the line below. host can be a static IP ('10.0.0.50'), 'auto' (or left blank) to find the device automatically -- no static IP/DHCP reservation needed -- or a mix: set 'hostname' to a known mDNS name like 'MyDrobo.local' as a second way to relocate it. expected_esa_id pins auto-discovery to one physical device (its permanent hardware serial -- printed in the agent log on first successful connect, so you can paste it in); leave it blank for first-run pairing. manual_discovery_ips are addresses you know, tried first, before the hostname and the mDNS browse -- use these when your network filters multicast (many corporate LANs, guest SSIDs and some consumer routers do), which is when browsing returns nothing however long it listens; they say where to look, never what to trust, so identity checks still apply in full. discovery_sweep (true unless you change it) lets the agent, when none of that finds the Drobo, also look on this PC's own private networks: the devices this PC already knows of, then the rest of its own network -- only private addresses, at most 1024 a search, read-only. Set it to false on a laptop that joins networks you do not own.",
     "driver": "mock",
     "host": "auto",
     "hostname": "",
     "expected_esa_id": "",
     "manual_discovery_ips": [],
-    "discovery_sweep": false,
+    "discovery_sweep": true,
     "username": "",
     "password": ""
   },

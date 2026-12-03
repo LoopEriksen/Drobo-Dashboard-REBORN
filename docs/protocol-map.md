@@ -155,6 +155,15 @@ Source: `/etc/avahi/services/nasd.service` in the firmware —
 Corroborated by `/usr/local/sbin/nasd.sh`, whose readiness check is literally
 `lsof -i :5000`.
 
+Not yet seen on the wire (2026-12-02): no run of this project has seen the 5N
+answer a `_nasd._tcp` question. Every run against real hardware had the Drobo's
+address saved, and on 2026-11-25 the maintainer's PC, started with no address
+saved, found nothing by mDNS, cause unknown. The confidence above stays
+`FIRMWARE`. The first recording script, `tools/capture-nasd.ps1`, filters by
+the Drobo's address "so UDP discovery is captured alongside TCP 5000", so the
+private 2026-07-25 capture may already hold the 5N answering an mDNS question,
+or not; nobody has looked.
+
 ---
 
 ## Connection model
@@ -526,12 +535,36 @@ if Bonjour is unreliable on modern Windows.
 **Implemented client-side (`sdk/drobo_nasd/discovery.py`), without
 needing any of the above commands.** Since the device *identifies itself* in
 the greeting (`mESAID`, the permanent hardware serial), the agent doesn't need
-`nasd`'s own auto-discovery machinery — it runs its own mDNS browse for
-`_nasd._tcp`, falls back to a `.local` hostname, then a last-known IP, then
-(opt-in only) a bounded subnet sweep, and treats "something answered on port
-5000" as provisional until the greeting's `mESAID` matches the serial the
-caller expects. A mismatch raises `IdentityMismatchError` rather than
-trusting the candidate. No static IP or manual-IP command needed.
+`nasd`'s own auto-discovery machinery. Since 2026-12-02 it looks in this
+order, cheapest and most likely first, and stops at the first step where the
+Drobo answers: the addresses it already knows (typed ones, then any its
+network search found, then the last one that worked); a `.local` hostname if
+one is set; its own mDNS browse for `_nasd._tcp`, asked on every private
+adapter three times within the 3-second window, with a listener for answers
+sent to the multicast group on the first browse and then at most once every
+ten minutes (on Windows it shares UDP 5353 with the PC's own mDNS service);
+and then a search of this PC's own networks --
+the devices in its ARP table, the /24 of the adapter that routes outward,
+the /24s of other private adapters with devices on them, and, only when a
+person asks from the app's picker, the rest of a wider network whose mask was
+measured. That search touches only private (RFC 1918) addresses, never this
+PC's own, at most 1024 in one run, 64 at once, and does to each exactly what a
+poll does: connect to TCP 5000 and read the greeting, writing nothing. It is
+on by default (`"discovery_sweep": false` turns it off; so do `0` and the
+words `"false"`, `"0"`, `"no"` and `"off"`, while a missing line or `null`
+leaves it on), runs on its own thread at the first miss, then at most every
+ten minutes. After the Drobo was found and lost again, the next run may
+come 60 s after the last one, until a run right after a loss finds it
+nowhere new; a Drobo that keeps dropping off at its own address is then
+searched for every ten minutes, not every minute. Until 2026-12-02
+the order was mDNS, hostname, last-known IP, then an opt-in /24 sweep.
+
+Everything found is provisional until the greeting's `mESAID` matches the
+serial the caller expects; a mismatch raises `IdentityMismatchError` rather
+than trusting the candidate. No static IP or manual-IP command needed -- but
+every real Drobo found so far was found at an address it was given: mDNS has
+not yet been seen to find one, and the network search has not yet run on a
+real network.
 
 ### Escape hatches
 

@@ -48,6 +48,13 @@ from drobo_nasd import (  # noqa: E402
 from drobo_nasd import esatm, eventlog, netcheck, sysinfo  # noqa: E402
 import run_agent  # noqa: E402
 
+# The driver's search of this PC's own networks prints its one line on
+# stderr, from its own thread, in one write. With stdout written a whole
+# line at a time too (not write-through, which PYTHONUNBUFFERED sets)
+# every check's line reaches a shared log whole, so a count of "  PASS"
+# lines (CI makes one) is the same on every run.
+sys.stdout.reconfigure(line_buffering=True, write_through=False)
+
 temp_dir = tempfile.mkdtemp(prefix="droboagent-")
 # Removed when the script exits, however it exits: a failed check or an
 # exception as well as a clean pass. Until 2026-09-16 every run left
@@ -1555,7 +1562,13 @@ def _fake_discover_mdns_empty(timeout=3.0):
 
 _original_discover_mdns = discovery.discover_mdns
 _original_verify_candidate = discovery.verify_candidate
+_original_search_networks = discovery.search_networks
+_simulator_network_searches = []
 discovery.discover_mdns = _fake_discover_mdns_empty
+# The simulator has no search of this PC's networks; one reaching the
+# SDK here is counted instead of run.
+discovery.search_networks = (
+    lambda **kwargs: _simulator_network_searches.append(kwargs))
 api._ApiRequestHandler._discover_cache = None
 # Nobody "in use" either, for this scenario --
 # restored in the finally below.
@@ -1586,6 +1599,11 @@ try:
     check("exactly one mDNS sweep happened",
           len(discover_calls) == 1,
           discover_calls)
+    check("the simulator runs no search of this PC's networks, and says "
+          "so", "network_search" in reply
+          and reply["network_search"] is None
+          and _simulator_network_searches == [],
+          (reply.get("network_search"), _simulator_network_searches))
 
     cached_status, cached_reply = call("/api/discover")
     check("a second call inside the 30s TTL returns the identical payload",
@@ -1606,6 +1624,7 @@ finally:
         saved_host, saved_esa_id)
     discovery.discover_mdns = _original_discover_mdns
     discovery.verify_candidate = _original_verify_candidate
+    discovery.search_networks = _original_search_networks
 
 print("\n== shares/discovery: /api/discover (a found device, and the in-use "
       "one is marked) ==")
@@ -2758,6 +2777,24 @@ http_server.server_close()
 # SDK call that could open a socket to a device is replaced by one that
 # records the attempt and fails, so a stray call is counted by a check
 # below rather than going out onto the network.
+#
+# Since 2026-12-02 a real driver whose discovery finds nothing also
+# searches this PC's own networks, and every section from here on runs
+# the real driver with its shipping default, which turns that search on.
+# The search connects to the addresses of whatever network this suite
+# runs on -- a CI runner's included -- so a recorder that finds nothing
+# replaces it here, and is never put back.
+_network_search_calls = []
+
+
+def _network_search_finds_nothing(**kwargs):
+    _network_search_calls.append(kwargs)
+    return discovery.NetworkSearchResult(
+        drobos=[], steps=[], probed_addresses=frozenset(),
+        person_asked=kwargs.get("person_asked", False))
+
+
+discovery.search_networks = _network_search_finds_nothing
 print("\n== starting with no Drobo to be found ==")
 
 _NO_DROBO_AGENT_PORT = 7432
@@ -2833,6 +2870,20 @@ discovery.resolve = _resolve_nothing
 esatm.read_snapshot = _must_not_reach("esatm.read_snapshot")
 sysinfo.get_sysinfo_and_performance = _must_not_reach("sysinfo")
 eventlog.get_event_log = _must_not_reach("eventlog")
+# The start-up search is held until the API has been shown to answer,
+# to prove the agent serves while it runs.
+_startup_search_running = threading.Event()
+_release_startup_search = threading.Event()
+
+
+def _network_search_held_until_released(**kwargs):
+    _startup_search_running.set()
+    _release_startup_search.wait(10)
+    return _network_search_finds_nothing(**kwargs)
+
+
+discovery.search_networks = _network_search_held_until_released
+_network_search_calls.clear()
 _no_drobo_monitor = _no_drobo_server = None
 try:
     _no_drobo_config = _write_agent_config(
@@ -2880,6 +2931,21 @@ try:
     check("the API is served: /api/ping answers",
           status == 200 and reply.get("ok") is True,
           (status, reply))
+    check("-- while the search of this PC's own networks, started at "
+          "start-up, is still running",
+          _startup_search_running.is_set()
+          and not _release_startup_search.is_set()
+          and _no_drobo_monitor.driver._network_search_busy(),
+          _network_search_calls)
+    _release_startup_search.set()
+    _no_drobo_monitor.driver.wait_for_network_search(5)
+    time.sleep(2.5)  # two more polls, each finding nothing
+    check("-- and the shipping config starts exactly one, however many "
+          "polls find nothing",
+          len(_network_search_calls) == 1
+          and _network_search_calls[0].get("person_asked") is False,
+          _network_search_calls)
+    discovery.search_networks = _network_search_finds_nothing
 
     def _fetch_unreachable_alerts():
         alerts = _call_no_drobo_agent("/api/alerts")[1].get("alerts", [])
@@ -2963,6 +3029,8 @@ try:
 finally:
     # Stopped BEFORE the real SDK functions go back, so the poll thread
     # can never reach a real one on its way out.
+    _release_startup_search.set()
+    discovery.search_networks = _network_search_finds_nothing
     if _no_drobo_server:
         _no_drobo_server.shutdown()
         _no_drobo_server.server_close()
@@ -3175,6 +3243,69 @@ check("-- the same JSON as before: a whole snapshot, every key",
       == set(Snapshot(reachable=False, source="test").to_dict()),
       sorted(_once_reading))
 check("-- and nothing on stderr", _once_errors == "", _once_errors)
+
+
+# --once has no poll loop to hand the network search to, so since
+# 2026-12-02 it waits for the one connect() started and connects again,
+# trying what the search found first. Discovery here finds the Drobo
+# only at an address handed to it from a search; the search's fake finds
+# it at a documentation address.
+def _resolve_only_what_the_search_found(*args, **kwargs):
+    _resolve_calls.append(kwargs)
+    found_candidates = kwargs.get("found_candidates") or []
+    if not found_candidates:
+        raise LookupError("no Drobo found. Tried: nothing (simulated: "
+                          "mDNS is filtered on this network)")
+    return discovery.VerificationResult(
+        candidate=found_candidates[0],
+        identity={"esa_id": _SIMULATED_ESA_ID, "name": "SimDrobo",
+                  "model": "Drobo 5N", "firmware": "4.2.2"},
+        first_run=True)
+
+
+def _network_search_finding_the_drobo(**kwargs):
+    _network_search_calls.append(kwargs)
+    return discovery.NetworkSearchResult(
+        drobos=[discovery.SeenDrobo(
+            discovery.Candidate("192.0.2.10", 5000, "sweep"),
+            {"esa_id": _SIMULATED_ESA_ID, "name": "SimDrobo"})],
+        steps=[discovery.NetworkSearchStep(
+            "outward", ["192.0.2.0/24"], 254, 0, 4.0)],
+        probed_addresses=frozenset({"192.0.2.10"}), person_asked=False)
+
+
+discovery.resolve = _resolve_only_what_the_search_found
+discovery.search_networks = _network_search_finding_the_drobo
+try:
+    _once_status, _once_out, _once_errors, _once_escaped = _run_once(
+        "once-searched", {"driver": "drobo5n", "host": "auto"})
+finally:
+    discovery.search_networks = _network_search_finds_nothing
+_once_reading = _reading_printed(_once_out)
+check("--once waits for the search of this PC's networks and reads the "
+      "Drobo it found: exit 0 with the reading",
+      _once_escaped is None and _once_status == 0
+      and _once_reading.get("reachable") is True
+      and _once_reading.get("device", {}).get("ip") == "192.0.2.10",
+      (_once_status, repr(_once_escaped), _once_out[-300:], _once_errors))
+check("-- saying which way found it, on stdout",
+      "discovered 192.0.2.10:5000 via sweep" in _once_out, _once_out[:300])
+check("-- and the search's own line on stderr",
+      "[drobo5n] network search (192.0.2.0/24: 254 addresses"
+      in _once_errors, _once_errors)
+
+# When that search finds nothing, --once ends; its message must not
+# promise the running agent's next search or reading.
+discovery.resolve = _resolve_nothing
+_once_status, _once_out, _once_errors, _once_escaped = _run_once(
+    "once-searched-nothing", {"driver": "drobo5n", "host": "auto"})
+check("--once whose search found nothing says so, and promises no later "
+      "search or reading, since it ends",
+      _once_escaped is None and _once_status == 1
+      and "found no Drobo." in _once_errors
+      and "runs again" not in _once_errors
+      and "next reading" not in _once_errors,
+      (_once_status, repr(_once_escaped), _once_errors))
 
 (discovery.resolve, esatm.read_snapshot, sysinfo.get_sysinfo_and_performance,
  eventlog.get_event_log) = _saved_sdk_functions
@@ -3655,6 +3786,68 @@ del _SELECT_DROBOS["drobo-a.example"]
 (discovery.verify_candidate, discovery.discover_mdns, esatm.read_snapshot,
  sysinfo.get_sysinfo_and_performance,
  eventlog.get_event_log) = _saved_select_functions
+
+# The app's picker asks /api/discover. Since 2026-12-02, when mDNS and
+# the address in use do not hold the paired Drobo (any Drobo, while none
+# is paired), the real driver's search of this PC's own networks runs at
+# once and its Drobos are listed too. Discovery, mDNS and the search are
+# all fakes here, and nothing is in use, so no device is read.
+print("\n== /api/discover on the real driver: the network search for a "
+      "person ==")
+_person_search_saved = (discovery.resolve, discovery.discover_mdns)
+discovery.resolve = _resolve_nothing
+discovery.discover_mdns = lambda timeout=3.0: []
+_person_config = _write_agent_config(
+    "person-search", {"driver": "drobo5n", "host": "auto"})
+_person_monitor = Monitor(_person_config, _RecordingNotifier())
+_person_server = None
+try:
+    _start_monitor(_person_monitor)
+    _person_monitor.driver.wait_for_network_search(5)
+    _person_server = api.build_http_server(_person_config, _person_monitor,
+                                           photo_store)
+    threading.Thread(target=_person_server.serve_forever,
+                     daemon=True).start()
+
+    def _network_search_seeing_drobo_a(**kwargs):
+        _network_search_calls.append(kwargs)
+        return discovery.NetworkSearchResult(
+            drobos=[discovery.SeenDrobo(
+                discovery.Candidate("192.0.2.21", 5000, "sweep"),
+                dict(_SELECT_DROBOS["192.0.2.21"]))],
+            steps=[discovery.NetworkSearchStep(
+                "outward", ["192.0.2.0/24"], 254, 0, 4.0)],
+            probed_addresses=frozenset(), person_asked=True)
+
+    discovery.search_networks = _network_search_seeing_drobo_a
+    api._ApiRequestHandler._discover_cache = None
+    _network_search_calls.clear()
+    status, reply = _call_select_agent(
+        "/api/discover", token=_person_config["agent"]["token"])
+    _searched_rows = [device for device in reply.get("devices", [])
+                      if device.get("host") == "192.0.2.21"]
+    check("the picker's search runs the network search when mDNS finds "
+          "nothing", status == 200 and len(_network_search_calls) == 1
+          and _network_search_calls[0].get("person_asked") is True,
+          (status, _network_search_calls))
+    check("-- and lists the Drobo it found, as found by the sweep",
+          len(_searched_rows) == 1
+          and _searched_rows[0]["found_by"] == "sweep"
+          and _searched_rows[0]["esa_id"] == _SELECT_ESA_ID_A,
+          reply.get("devices"))
+    check("-- and says where it looked",
+          (reply.get("network_search") or {}).get("steps", [{}])[0].get(
+              "networks") == ["192.0.2.0/24"]
+          and reply["network_search"]["drobo_count"] == 1,
+          reply.get("network_search"))
+finally:
+    discovery.search_networks = _network_search_finds_nothing
+    api._ApiRequestHandler._discover_cache = None
+    if _person_server:
+        _person_server.shutdown()
+        _person_server.server_close()
+    _person_monitor.stop()
+    discovery.resolve, discovery.discover_mdns = _person_search_saved
 
 # An unreachable Drobo says nothing about its drives. Until 2026-11-02
 # every poll that failed cleared each standing drive, capacity,

@@ -33,9 +33,13 @@ nothing else; see pairing.py.
     GET  /api/discover[?host=]  Drobos visible on this network, each
                                  already identified, so a front-end can
                                  list them and let you pick one instead
-                                 of typing an address. ?host= adds one
-                                 typed address to the search, for
-                                 networks that filter mDNS entirely
+                                 of typing an address: mDNS and the one
+                                 in use, then, when those do not hold
+                                 the paired Drobo, a search of this
+                                 PC's own networks ("network_search").
+                                 ?host= looks at one typed address
+                                 only, for networks that filter mDNS
+                                 entirely
     POST /api/drobo/select      {"host": H, "esa_id": S} (S optional)
                                  watch the Drobo at H from now on, no
                                  restart, and keep it in config.json.
@@ -171,6 +175,7 @@ nothing else; see pairing.py.
 
 from __future__ import annotations
 
+import concurrent.futures
 import functools
 import http
 import json
@@ -541,9 +546,16 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
 
     _shares_lock = threading.Lock()
 
-    # Network discovery costs a few seconds of listening, so the front
-    # page doesn't get to re-run it on every render.
+    # Network discovery costs a few seconds of listening -- and, when
+    # mDNS does not find the paired Drobo, up to about twenty more for
+    # the search of this PC's own networks -- so the front page doesn't
+    # get to re-run it on every render. DISCOVERY_LISTEN_SECONDS is the
+    # mDNS window, and also how long one candidate's greeting may take.
     DISCOVERY_LISTEN_SECONDS = 3.0
+    # How many candidates /api/discover identifies at once, so the
+    # in-use address and every mDNS answer cost about one probe's time
+    # together rather than one probe each.
+    DISCOVERY_IDENTIFY_WORKERS = 8
     DISCOVERY_CACHE_SECONDS = 30.0
     # (time.time() it was cached at, payload), or None.
     _discover_cache: tuple[float, dict] | None = None
@@ -2595,6 +2607,19 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         "manual"` so a front-end can be honest about where it came from,
         and it earns no extra trust for having been typed.
 
+        Without `?host=`, when mDNS and the address in use do not hold
+        the paired Drobo (any Drobo, while none is paired), the driver's
+        search of this PC's own networks runs at once and its Drobos are
+        listed too, `found_by` "neighbour" or "sweep"; `network_search`
+        says where it looked (null when it did not run). When a search
+        had ended moments before, the picker's run carries on from it
+        and `network_search` holds both runs' steps; each run keeps to
+        its own limits, so their address counts can add up to more than
+        the 1024 one run may try. That search is read-only like the
+        rest: a connection to port 5000 and the greeting the device
+        pushes. It can take about 20 seconds more, which is why the
+        Windows app gives this request its own longer timeout.
+
         Read-only and safe to call repeatedly, but it does cost a few
         seconds of mDNS listening, so it is cached briefly. A request
         naming a host skips the cache in both directions -- it must
@@ -2661,6 +2686,10 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         if error_body:
             return None, error_body
         devices_found = self._identify_candidates(candidates, current_host)
+        network_search = None
+        if not manual_host:
+            network_search = self._add_network_search_devices(
+                driver, devices_found, current_host)
 
         # The simulated Drobo has no address, so there is nothing on the
         # network to find -- which left the device picker empty and the
@@ -2677,7 +2706,65 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
             devices_found.append(self._simulated_device_entry())
 
         return {"devices": devices_found,
-                "searched_for_seconds": self.DISCOVERY_LISTEN_SECONDS}, None
+                "searched_for_seconds": self.DISCOVERY_LISTEN_SECONDS,
+                "network_search": network_search}, None
+
+    def _add_network_search_devices(self, driver, devices_found: list,
+                                    current_host: str) -> dict | None:
+        """
+        When the identified devices do not hold the paired Drobo (or
+        any Drobo, while none is paired), run the driver's network
+        search for a person and add each Drobo it saw that is not
+        listed yet. Returns the search's summary for the
+        "network_search" key, or None when it did not run.
+
+        Looked up with getattr: the simulator has no network search, so
+        every simulator test stays off the network.
+        """
+        search_for_person = getattr(driver, "search_networks_for_person",
+                                    None)
+        if (search_for_person is None
+                or self._paired_drobo_listed(driver, devices_found)):
+            return None
+        search_result = search_for_person()
+        if search_result is None:
+            return None
+        listed_hosts = {device["host"] for device in devices_found}
+        for seen in search_result.drobos:
+            if seen.candidate.host in listed_hosts:
+                continue
+            listed_hosts.add(seen.candidate.host)
+            devices_found.append(self._identified_device_entry(
+                seen.candidate, seen.identity, current_host))
+        return self._network_search_summary(search_result)
+
+    @staticmethod
+    def _paired_drobo_listed(driver, devices_found: list) -> bool:
+        """True when the list already holds the paired Drobo, or any
+        Drobo while none is paired -- the network search is then not
+        needed."""
+        paired_esa_id = getattr(driver, "_known_esa_id", "")
+        if not paired_esa_id:
+            return bool(devices_found)
+        return any(device["esa_id"] == paired_esa_id
+                   for device in devices_found)
+
+    @staticmethod
+    def _network_search_summary(search_result) -> dict:
+        """The "network_search" value: where the search looked and what
+        it saw, in plain JSON."""
+        return {
+            "person_asked": search_result.person_asked,
+            "steps": [{
+                "name": step.name,
+                "networks": list(step.networks),
+                "tried_address_count": step.tried_address_count,
+                "untried_address_count": step.untried_address_count,
+                "duration_seconds": step.duration_seconds,
+            } for step in search_result.steps],
+            "drobo_count": len(search_result.drobos),
+            "skipped_reason": search_result.skipped_reason,
+        }
 
     def _discovery_candidates(self, manual_host: str, driver,
                               current_host: str):
@@ -2727,27 +2814,58 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         cannot encode ("drobo..local", a label over 63 characters)
         raises UnicodeError, a ValueError, and did the same until
         2026-11-20.
+
+        Since 2026-12-02 up to DISCOVERY_IDENTIFY_WORKERS candidates are
+        identified at once, the entries still in candidate order, so
+        the address in use and every mDNS answer together cost about
+        one probe's time before the network search gets its turn. An
+        executor is fine here, unlike in the network search: this
+        request waits for it anyway, and each item ends within one
+        greeting read and an ARP lookup.
         """
-        devices_found: list[dict] = []
+        unique_candidates = self._first_candidate_per_host(candidates)
+        if not unique_candidates:
+            return []
+        worker_count = min(self.DISCOVERY_IDENTIFY_WORKERS,
+                           len(unique_candidates))
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=worker_count) as pool:
+            identities = list(pool.map(self._identity_of_candidate,
+                                       unique_candidates))
+        return [self._identified_device_entry(candidate, identity,
+                                              current_host)
+                for candidate, identity in zip(unique_candidates, identities)
+                if identity is not None]
+
+    @staticmethod
+    def _first_candidate_per_host(candidates) -> list:
+        """`candidates` with each host kept once, at its first place,
+        so no address is probed twice."""
+        unique_candidates = []
         hosts_seen: set[str] = set()
         for candidate in candidates:
             if candidate.host in hosts_seen:
                 continue
             hosts_seen.add(candidate.host)
-            try:
-                # No expected_esa_id: we are listing what's out there,
-                # not asserting which one is yours. Identity pinning
-                # still happens in the driver when you actually connect.
-                verified_candidate = discovery.verify_candidate(
-                    candidate, timeout=self.DISCOVERY_LISTEN_SECONDS)
-            except (OSError, ValueError, discovery.IdentityMismatchError,
-                    esatm.FrameError, ElementTree.ParseError):
-                # answered badly or not at all;
-                # not a Drobo we can use
-                continue
-            devices_found.append(self._identified_device_entry(
-                candidate, verified_candidate.identity, current_host))
-        return devices_found
+            unique_candidates.append(candidate)
+        return unique_candidates
+
+    def _identity_of_candidate(self, candidate) -> dict | None:
+        """
+        What one candidate's greeting says about it, or None when it
+        answered badly or not at all -- not a Drobo we can use.
+
+        No expected_esa_id: this lists what is out there, not which one
+        is yours. Identity pinning still happens in the driver when you
+        actually connect.
+        """
+        try:
+            verified_candidate = discovery.verify_candidate(
+                candidate, timeout=self.DISCOVERY_LISTEN_SECONDS)
+        except (OSError, ValueError, discovery.IdentityMismatchError,
+                esatm.FrameError, ElementTree.ParseError):
+            return None
+        return verified_candidate.identity
 
     @staticmethod
     def _identified_device_entry(candidate, identity: dict,
@@ -3041,6 +3159,13 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         describe the Drobo watched until now (its shares, which row is
         "in use"), and a dashboard opened on the new one must not be
         handed them.
+
+        _discover_lock is held for a whole picker search, which since
+        2026-12-02 can include the search of this PC's own networks
+        (up to about 40 seconds at worst), so a change of Drobo that
+        lands during one waits for it here. The app sends that change on
+        its 120-second write client and the browser's fetch has no
+        timeout, so it is a wait, not a failure.
         """
         cls._invalidate_shares_cache()
         with cls._discover_lock:

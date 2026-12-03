@@ -234,6 +234,10 @@
                     <StackPanel x:Name="SearchingPanel" Visibility="Collapsed" Margin="0,4,0,14">
                         <TextBlock Text="Searching the network…" Style="{StaticResource Label}" FontSize="13" Margin="0,0,0,8"/>
                         <ProgressBar IsIndeterminate="True" Height="4" Background="#22262E" Foreground="#2C7BC4" BorderThickness="0"/>
+                        <!-- since 2026-12-02 the agent's search can take this long:
+                             see AgentSearchTimeoutSeconds in MainWindow.xaml.cs -->
+                        <TextBlock Text="If nothing answers straight away, the agent also checks this PC's own networks, which can take up to about 40 seconds."
+                                   Style="{StaticResource Label}" TextWrapping="Wrap" Margin="0,8,0,0"/>
                     </StackPanel>
 
                     <!-- Focusable="False": ItemsControl derives from Control, which

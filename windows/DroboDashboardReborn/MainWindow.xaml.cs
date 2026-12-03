@@ -48,6 +48,15 @@ public partial class MainWindow : Window
     /// WriteOutcomes.AgentWriteTimeoutSeconds.</summary>
     private const int AgentRequestTimeoutSeconds = 8;
 
+    /// <summary>How long the picker's search (/api/discover) may take. When
+    /// mDNS does not find the Drobo the agent also searches this PC's own
+    /// networks, so the answer can take up to about 40 seconds at worst --
+    /// about 5 for mDNS, up to 8 to read what it names and up to 23 for that
+    /// search add up to 36, and the picker's caption rounds up --
+    /// which a read's 8 seconds would cut off as "is the agent running?"
+    /// (since 2026-12-02).</summary>
+    private const int AgentSearchTimeoutSeconds = 45;
+
     /// <summary>How often the Status tab re-reads /api/status. The footer's
     /// "polling every 10s" and several comments say 10s too.</summary>
     private const int StatusPollIntervalSeconds = 10;
@@ -58,6 +67,11 @@ public partial class MainWindow : Window
     /// delete, DroboApps Start/Stop -- whose answer can take the agent far
     /// longer than a read's 8 seconds; see PostWriteJson.</summary>
     private readonly HttpClient _agentWriteHttpClient = new() { Timeout = TimeSpan.FromSeconds(WriteOutcomes.AgentWriteTimeoutSeconds) };
+
+    /// <summary>The client for the picker's search alone; see
+    /// AgentSearchTimeoutSeconds. A typed address's check
+    /// (/api/discover?host=) runs no search, so it keeps the read client.</summary>
+    private readonly HttpClient _agentSearchHttpClient = new() { Timeout = TimeSpan.FromSeconds(AgentSearchTimeoutSeconds) };
     private readonly DispatcherTimer _statusPollTimer = new() { Interval = TimeSpan.FromSeconds(StatusPollIntervalSeconds) };
     private readonly ObservableCollection<DriveRow> _bays = new();
     private readonly ObservableCollection<VolumeRow> _volumes = new();
@@ -601,22 +615,24 @@ public partial class MainWindow : Window
     /// the config file found a different token. Once, and only on a change:
     /// a token that is simply wrong must not be retried in a loop, and an
     /// unchanged one would only be refused again. The caller owns the
-    /// response it gets back.
+    /// response it gets back. <paramref name="client"/> is the read client
+    /// unless the caller needs a longer wait (the picker's search).
     /// </summary>
-    private async Task<HttpResponseMessage> GetFromAgentRereadingTokenOnce(string path)
+    private async Task<HttpResponseMessage> GetFromAgentRereadingTokenOnce(string path, HttpClient? client = null)
     {
-        var response = await SendAgentGet(path);
+        var response = await SendAgentGet(path, client);
         if (response.StatusCode != HttpStatusCode.Unauthorized || !TryRereadAgentToken()) return response;
         response.Dispose();
-        return await SendAgentGet(path);
+        return await SendAgentGet(path, client);
     }
 
-    /// <summary>One GET to the agent with the token in the box now.</summary>
-    private async Task<HttpResponseMessage> SendAgentGet(string path)
+    /// <summary>One GET to the agent with the token in the box now, on
+    /// <paramref name="client"/>, or the read client when none is given.</summary>
+    private async Task<HttpResponseMessage> SendAgentGet(string path, HttpClient? client = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, BaseUrl + path);
         request.Headers.Add("X-Agent-Token", Token.Password);
-        return await _agentHttpClient.SendAsync(request);
+        return await (client ?? _agentHttpClient).SendAsync(request);
     }
 
     /// <summary>
@@ -714,9 +730,12 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// Asks the agent what Drobos it can see (/api/discover). This is the
-    /// agent's own mDNS search plus the one it's already talking to -- it
-    /// takes a few seconds and is cached briefly agent-side, so calling this
-    /// again from Refresh is cheap.
+    /// agent's own mDNS search plus the one it's already talking to, and,
+    /// when those do not hold the Drobo, the agent's search of this PC's own
+    /// networks. It takes a few seconds, up to about 40 seconds when that
+    /// search runs (hence its own client, AgentSearchTimeoutSeconds), and is
+    /// cached briefly agent-side, so calling this again from Refresh is
+    /// cheap.
     ///
     /// When auto-discovery is turned off (see AutoDiscoveryCheck_Changed),
     /// this never calls the agent at all -- the picker shows only whatever
@@ -749,7 +768,7 @@ public partial class MainWindow : Window
         SetSearching(true);
         try
         {
-            using var response = await GetFromAgentRereadingTokenOnce("/api/discover");
+            using var response = await GetFromAgentRereadingTokenOnce("/api/discover", _agentSearchHttpClient);
             // A newer search started while this request was out: its answer,
             // a token refusal included, is about a search nobody is waiting
             // for. Until 2026-11-02 a refusal or failure here still reached

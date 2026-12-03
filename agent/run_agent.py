@@ -28,7 +28,7 @@ import webbrowser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from drobo_agent import api, config, notify, pairing  # noqa: E402
+from drobo_agent import api, config, drivers, notify, pairing  # noqa: E402
 from drobo_agent.monitor import (  # noqa: E402
     CANNOT_READ_DROBO_ERRORS, Monitor, why_drobo_cannot_be_read)
 from drobo_agent.photos import PhotoStore  # noqa: E402
@@ -135,7 +135,7 @@ def _print_one_reading(monitor: Monitor) -> int:
     Anything else connect() raises is a bug and still surfaces as one.
     """
     try:
-        monitor.driver.connect()
+        _connect_for_one_reading(monitor.driver)
     except CANNOT_READ_DROBO_ERRORS as exc:
         print("[agent] no reading taken: "
               + why_drobo_cannot_be_read(monitor.driver, exc),
@@ -143,6 +143,35 @@ def _print_one_reading(monitor: Monitor) -> int:
         return 1
     print(json.dumps(monitor.poll_once().to_dict(), indent=2))
     return 0
+
+
+def _connect_for_one_reading(driver) -> None:
+    """
+    connect(), and when it found nothing, wait for the search of this
+    PC's own networks that connect() started and try once more, so
+    --once answers the way the running agent would rather than before
+    its search has looked.
+
+    The second connect() tries what the search found first. When the
+    search found nothing it raises again, now saying so, and starts no
+    second search (the next is not due for ten minutes). A driver with
+    no network search (the simulator), or with it switched off, is not
+    waited for. Worst case about half a minute: the quick search, the
+    network search, the quick search again.
+
+    The driver is told first that this is a one-off reading
+    (one_reading_only), so a not-found message says what the search
+    did and does not promise another: this process ends instead.
+    """
+    driver.one_reading_only = True
+    try:
+        driver.connect()
+    except drivers.DroboNotFoundError:
+        wait_for_network_search = getattr(driver, "wait_for_network_search",
+                                          None)
+        if wait_for_network_search is None or not wait_for_network_search():
+            raise
+        driver.connect()
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:

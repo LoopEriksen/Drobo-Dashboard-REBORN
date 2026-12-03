@@ -14,11 +14,16 @@ Two drivers exist today:
 
   Drobo5NDriver  The real one, and it works against real hardware,
                  not a stub: reads the live status greeting
-                 (esatm.py), discovers the device by mDNS when its
-                 address changes (discovery.py), and tops up chassis
-                 temperature/uptime from the command channel
-                 (sysinfo.py), all confirmed against a live Drobo 5N.
-                 See docs/protocol-map.md for what's been measured.
+                 (esatm.py) and tops up chassis temperature/uptime
+                 from the command channel (sysinfo.py), both confirmed
+                 against a live Drobo 5N. When the device's address
+                 is not known or stops answering, it looks for it
+                 again (discovery.py): at the addresses it knows, by
+                 name, by mDNS, and then by searching this PC's own
+                 networks. Every real Drobo found so far was found at
+                 an address it was given; the rest of that search has
+                 not yet been seen to find one. See
+                 docs/protocol-map.md for what's been measured.
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ import copy
 import math
 import os
 import random
+import sys
 import threading
 import time
 from collections import deque
@@ -58,8 +64,9 @@ from drobo_nasd import (
 class DroboNotFoundError(LookupError):
     """
     Automatic discovery ran and nothing answered as a Drobo: not a typed
-    address, not the last-known one, not mDNS, and not the subnet sweep
-    if it is switched on.
+    address, not one the network search found, not the last-known one,
+    not the hostname and not mDNS. The search of this PC's own networks
+    runs on its own thread, and the message says what it has done.
 
     A network condition, not a configuration error. The Drobo may be
     off, asleep or still booting, or this PC's own network may not be up
@@ -138,6 +145,227 @@ PROBE_TOOL_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__)))), "tools", "drobo_probe.py")
 
+#: The monotonic clock, as it was when this module loaded. The network
+#: search's timing reads it, never drivers.time, which a test suite
+#: replaces with a stand-in that has only time().
+_monotonic_seconds = time.monotonic
+
+#: The words a config.json switch may be written with, besides true and
+#: false themselves.
+_TRUE_WORDS = frozenset({"true", "1", "yes", "on"})
+_FALSE_WORDS = frozenset({"false", "0", "no", "off"})
+
+
+def _config_flag(value, default: bool) -> bool:
+    """
+    A config.json switch as a bool: absent (None) is `default`; true or
+    false is itself; 1 and 0, and the words "true"/"yes"/"on"/"1" and
+    "false"/"no"/"off"/"0" in any case, are what they say. Anything
+    else is `default`.
+
+    bool(value) is not enough for a switch that is on by default: the
+    string "false" is a true value in Python, so a person who typed
+    "discovery_sweep": "false" would have been ignored.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if not isinstance(value, str):
+        return default
+    word = value.strip().lower()
+    if word in _TRUE_WORDS:
+        return True
+    if word in _FALSE_WORDS:
+        return False
+    return default
+
+
+def _as_sentence(text: str) -> str:
+    """`text` ending in a full stop, so the sentence that follows it in
+    a message does not run on from it; text that already ends a
+    sentence is left as it is."""
+    text = text.rstrip()
+    if not text or text.endswith((".", "!", "?")):
+        return text
+    return text + "."
+
+
+def _found_drobo_sentence(search_result: discovery.NetworkSearchResult,
+                          pinned_esa_id: str,
+                          one_reading_only: bool = False) -> str:
+    """
+    The not-found message's sentence for a finished search that saw a
+    Drobo, or "" when it saw none: ours (the pinned serial, or any while
+    nothing is pinned) first, otherwise the first stranger. A one-off
+    reading (--once) has no next reading to promise.
+
+    The stranger is named as esa_id='...' ('...'), the shape
+    discovery's own refusals use, because that is the shape the Windows
+    app's masked diagnostics copy recognises and hides; a serial in
+    bare parentheses would be copied unmasked into a public issue.
+    """
+    ours = [seen for seen in search_result.drobos
+            if not pinned_esa_id
+            or seen.identity.get("esa_id") == pinned_esa_id]
+    if ours and one_reading_only:
+        return ("A search of this PC's own networks found the Drobo at "
+                f"{ours[0].candidate.host}.")
+    if ours:
+        return ("A search of this PC's own networks found the Drobo at "
+                f"{ours[0].candidate.host}; the next reading tries it "
+                "first.")
+    if not search_result.drobos:
+        return ""
+    stranger = search_result.drobos[0]
+    return ("A search of this PC's own networks found a Drobo that is not "
+            "the one this agent watches, "
+            f"esa_id={stranger.identity.get('esa_id', '')!r} "
+            f"({stranger.identity.get('name', '?')!r}), at "
+            f"{stranger.candidate.host}.")
+
+
+def _finished_search_sentence(search_result: discovery.NetworkSearchResult,
+                              pinned_esa_id: str,
+                              one_reading_only: bool = False) -> str:
+    """
+    What the not-found message says about a search that has finished:
+    what it found, that it had nowhere to look, or where it looked and
+    when it runs again -- except after a one-off reading (--once),
+    which ends instead of searching again.
+    """
+    found_sentence = _found_drobo_sentence(search_result, pinned_esa_id,
+                                           one_reading_only)
+    if found_sentence:
+        return found_sentence
+    if search_result.skipped_reason and not search_result.steps:
+        return ("No search of this PC's own networks ran: none of them is "
+                "a private network with other devices on it.")
+    where = _where_searched(search_result.steps)
+    found_nothing = ("A search of this PC's own networks"
+                     + (f" ({where})" if where else "") + " found no Drobo")
+    if one_reading_only:
+        return found_nothing + "."
+    return (found_nothing + "; it runs again within 10 minutes while the "
+            "Drobo is missing, and at once when the app's picker "
+            "searches.")
+
+
+def _running_search_sentence(one_reading_only: bool) -> str:
+    """The not-found message's sentence while a search runs. A one-off
+    reading (--once) has no next reading to promise."""
+    if one_reading_only:
+        return ("A search of this PC's own networks is running now and "
+                "takes up to about 20 seconds.")
+    return ("A search of this PC's own networks is running now and takes "
+            "up to about 20 seconds; if it finds the Drobo, the next "
+            "reading tries it first.")
+
+
+def _next_search_sentence(soon_after_loss: bool) -> str:
+    """
+    When the next search comes, for a Drobo read since the last one:
+    within a minute, or within ten once a search right after a loss
+    found it nowhere new (Drobo5NDriver._update_soon_search_rule).
+    """
+    if soon_after_loss:
+        return ("A search of this PC's own networks runs again within a "
+                "minute while the Drobo is missing.")
+    return ("A search of this PC's own networks runs again within 10 "
+            "minutes while the Drobo is missing.")
+
+
+def _where_searched(steps: list[discovery.NetworkSearchStep]) -> str:
+    """
+    Where a search looked, as a person would say it: "the 6 devices this
+    PC knew of, 10.0.0.0/24, the rest of 10.0.4.0/22", and that it was
+    cut short when addresses were left untried.
+    """
+    places = [_place_searched(step) for step in steps]
+    if any(step.untried_address_count for step in steps):
+        places.append("cut short at its time or address limit")
+    return ", ".join(place for place in places if place)
+
+
+def _place_searched(step: discovery.NetworkSearchStep) -> str:
+    """Where one step looked, in the words _where_searched joins."""
+    if step.name == "neighbours":
+        device_count = (step.tried_address_count
+                        + step.untried_address_count)
+        noun = "device" if device_count == 1 else "devices"
+        return f"the {device_count} {noun} this PC knew of"
+    if step.name == "rest":
+        return ", ".join(f"the rest of {network}"
+                         for network in step.networks)
+    return ", ".join(step.networks)
+
+
+def _network_search_summary(search_result: discovery.NetworkSearchResult,
+                            pinned_esa_id: str,
+                            duration_seconds: float) -> str:
+    """
+    The one line a finished network search prints, for the agent window:
+    where it looked, how many addresses, how long, and what it found.
+    """
+    if search_result.skipped_reason and not search_result.steps:
+        return ("[drobo5n] network search: nothing to search -- "
+                f"{search_result.skipped_reason}")
+    parts = [_step_summary(step) for step in search_result.steps]
+    if search_result.person_asked:
+        parts.insert(0, "asked for by the app's picker")
+    parts.append(f"{duration_seconds:.1f} s")
+    return (f"[drobo5n] network search ({'; '.join(parts)}): "
+            + _search_outcome(search_result, pinned_esa_id))
+
+
+def _step_summary(step: discovery.NetworkSearchStep) -> str:
+    """One step, as the summary line names it."""
+    if step.name == "neighbours":
+        summary = f"neighbours: {step.tried_address_count}"
+    else:
+        summary = (f"{_place_searched(step)}: "
+                   f"{step.tried_address_count} addresses")
+    if step.untried_address_count:
+        summary += f", {step.untried_address_count} left untried"
+    return summary
+
+
+def _search_outcome(search_result: discovery.NetworkSearchResult,
+                    pinned_esa_id: str) -> str:
+    """What the summary line says a search found."""
+    ours = [seen for seen in search_result.drobos
+            if not pinned_esa_id
+            or seen.identity.get("esa_id") == pinned_esa_id]
+    if ours:
+        return f"found the Drobo at {ours[0].candidate.host}"
+    if search_result.drobos:
+        hosts = ", ".join(seen.candidate.host
+                          for seen in search_result.drobos)
+        return f"found only Drobos that are not this agent's, at {hosts}"
+    return "no Drobo"
+
+
+def _merged_search_results(
+    earlier_result: discovery.NetworkSearchResult | None,
+    later_result: discovery.NetworkSearchResult,
+) -> discovery.NetworkSearchResult:
+    """
+    A person's search that followed a recent one, as one search: the
+    later run skipped what the earlier one tried, so only together do
+    they say where the search looked.
+    """
+    if earlier_result is None:
+        return later_result
+    steps = earlier_result.steps + later_result.steps
+    return discovery.NetworkSearchResult(
+        drobos=earlier_result.drobos + later_result.drobos,
+        steps=steps,
+        probed_addresses=(earlier_result.probed_addresses
+                          | later_result.probed_addresses),
+        person_asked=later_result.person_asked,
+        skipped_reason="" if steps else (later_result.skipped_reason
+                                         or earlier_result.skipped_reason))
+
 
 class DroboDriver:
     """Base class.
@@ -160,6 +388,11 @@ class DroboDriver:
     #: written by config.display_path; "config.json" is for a driver
     #: built without one, as the test suites build them.
     config_file_display = "config.json"
+
+    #: True when the process takes one reading and then ends:
+    #: run_agent.py --once sets it. A driver's messages then promise no
+    #: later reading or search, because none will come.
+    one_reading_only = False
 
     def __init__(self, drobo_config: dict):
         """Take the drobo section of the agent's config.
@@ -1445,17 +1678,26 @@ class Drobo5NDriver(DroboDriver):
     config, static IP (works exactly as before):
         "drobo": {"driver": "drobo5n", "host": "10.0.0.50",
                   "port": 5000}
+    When that address stops answering, the agent looks for the Drobo the
+    way auto mode below does, the network search included, so it can
+    follow a Drobo whose address changed; "discovery_sweep": false keeps
+    it to the addresses it knows, the hostname and mDNS.
 
     config, no static IP needed -- "host" absent or "auto" runs
-    discovery (sdk/drobo_nasd/discovery.py: mDNS, then optional
-    "hostname", then a last-known IP remembered in memory, then an
-    opt-in subnet sweep):
+    discovery (sdk/drobo_nasd/discovery.py). Every poll that cannot
+    find the Drobo runs the quick search: the addresses it knows
+    (typed in manual_discovery_ips, found by the network search, then
+    the last one that worked, remembered in memory), then the optional
+    "hostname", then mDNS. The search of this PC's own networks runs
+    on its own thread, at the first miss and then at most every ten
+    minutes, and at once when the app's picker asks; "discovery_sweep":
+    false switches it off:
         "drobo": {
             "driver": "drobo5n",
             "host": "auto",
             "hostname": "MyDrobo.local",
             "expected_esa_id": "drbXXXXXXXXXXXX",
-            "discovery_sweep": false
+            "discovery_sweep": true
         }
 
     (The values above are placeholders. Your own device's serial is
@@ -1488,6 +1730,38 @@ class Drobo5NDriver(DroboDriver):
 
     name = "drobo5n"
 
+    #: How often the network search may run while the Drobo stays
+    #: missing. A missing 5N is off, rebooting or on another network
+    #: for minutes, not seconds; the quick search on every poll catches
+    #: the usual return; and a search costs up to 1024 connection
+    #: attempts -- fine a few times an hour on a home network, not
+    #: every ten seconds.
+    NETWORK_SEARCH_INTERVAL_SECONDS = 600.0
+    #: After the Drobo was found and then lost, the next search may come
+    #: this soon after the last one ended, so a Drobo that goes missing
+    #: is looked for promptly. A search that came after a loss and found
+    #: the Drobo nowhere new turns this off until one finds it somewhere
+    #: new (_update_soon_search_rule), so a link that flaps costs a
+    #: search every ten minutes, not every minute.
+    NETWORK_SEARCH_MIN_GAP_SECONDS = 60.0
+    #: A search that ended this recently answers the app's picker
+    #: instead of a new one, when it saw a Drobo or was asked for by a
+    #: person itself.
+    PERSON_SEARCH_REUSE_SECONDS = 30.0
+    #: The most a person's search may take, waiting for one already
+    #: running included; one greeting read already under way may add
+    #: discovery.PROBE_READ_TIMEOUT_SECONDS.
+    PERSON_SEARCH_MAX_SECONDS = 20.0
+    #: A person's search does not start with less time than this left;
+    #: the result just waited for answers instead.
+    PERSON_SEARCH_MIN_SECONDS = 3.0
+    #: How long --once waits for the search its connect() started: a
+    #: search ends within about 18 seconds, plus a little to spare.
+    NETWORK_SEARCH_WAIT_SECONDS = 20.0
+    #: How long close() waits for a search to stop. Its threads are
+    #: daemons, so an agent that is exiting never waits for more.
+    NETWORK_SEARCH_JOIN_SECONDS = 2.0
+
     def __init__(self, drobo_config: dict):
         """
         Read the drobo block of config.json. Nothing touches the
@@ -1497,6 +1771,7 @@ class Drobo5NDriver(DroboDriver):
         super().__init__(drobo_config)
         self._read_connection_settings(drobo_config)
         self._init_command_port_caches(drobo_config)
+        self._init_network_search_state()
         # Held for a whole poll and for a change of Drobo
         # (watch_drobo_at), so a poll already under way against the old
         # address cannot finish after the change and put that address
@@ -1514,12 +1789,14 @@ class Drobo5NDriver(DroboDriver):
         self.hostname = (drobo_config.get("hostname") or "").strip()
         self.expected_esa_id = (
             drobo_config.get("expected_esa_id") or "").strip()
-        self.discovery_sweep_enabled = bool(
-            drobo_config.get("discovery_sweep", False))
+        # The search of this PC's own networks: on unless config.json
+        # says false (see _config_flag for why not bool()).
+        self.discovery_sweep_enabled = _config_flag(
+            drobo_config.get("discovery_sweep"), default=True)
 
         # Addresses somebody typed because mDNS doesn't work on their
         # network. Tried before the multicast browse -- see
-        # discovery._gather_candidates for why that order, and why it
+        # discovery._quick_steps for why that order, and why it
         # changes nothing about identity verification. This used to
         # exist on the MOCK driver as a config-shaped placeholder that
         # nothing read; it is now the real thing, on the real driver,
@@ -1633,6 +1910,7 @@ class Drobo5NDriver(DroboDriver):
         self.answering_as_another_drobo = False
         if not self._known_esa_id:
             self._known_esa_id = esa_id
+        self._note_drobo_read(drobo_changed=False)
 
     def _discover(self) -> discovery.VerificationResult:
         """
@@ -1642,18 +1920,28 @@ class Drobo5NDriver(DroboDriver):
         discovery's own message; finding nothing becomes
         DroboNotFoundError, which the monitor treats as "not reachable
         yet" rather than as a configuration error.
+
+        This is the quick search only (discovery.resolve with
+        try_sweep=False): what the network search found last is tried
+        first among the known addresses, and when nothing answers the
+        network search is started on its own thread if it is due, so a
+        poll never waits for it. It is started before the message is
+        built, so the message can say it is running.
         """
         last_known_host = self._resolved_host or (
             self.host if not self._uses_auto_discovery else "")
+        with self._network_search_state_lock:
+            found_by_network_search = list(self._found_by_network_search)
         try:
             verified = discovery.resolve(
                 expected_esa_id=self._known_esa_id,
                 hostname=self.hostname,
                 last_known_ip=last_known_host,
                 port=self.port,
-                try_sweep=self.discovery_sweep_enabled,
+                try_sweep=False,
                 timeout=self.timeout_seconds,
                 manual_ips=self.manual_discovery_ips,
+                found_candidates=found_by_network_search,
             )
         except discovery.IdentityMismatchError:
             # A device answered, and it is provably not ours. Let this
@@ -1665,8 +1953,10 @@ class Drobo5NDriver(DroboDriver):
             # is visible in the code.
             raise
         except LookupError as exc:
-            raise DroboNotFoundError(
-                self._not_found_message(last_known_host, exc)) from exc
+            self._start_network_search_if_due()
+            raise DroboNotFoundError(self._not_found_message(
+                last_known_host, exc,
+                found_count=len(found_by_network_search))) from exc
         self._remember_working_address(
             verified.identity["esa_id"], verified.candidate.host,
             verified.candidate.port)
@@ -1674,8 +1964,8 @@ class Drobo5NDriver(DroboDriver):
             self._print_first_run_pairing(verified)
         return verified
 
-    def _not_found_message(self, last_known_host: str,
-                           exc: LookupError) -> str:
+    def _not_found_message(self, last_known_host: str, exc: LookupError,
+                           found_count: int | None = None) -> str:
         """
         What the "cannot reach" alert says when discovery found nothing:
         what was tried, discovery's own reason, and what to check.
@@ -1703,24 +1993,44 @@ class Drobo5NDriver(DroboDriver):
         firewall, so it meets that prompt too. Private only, never
         Public: the agent is for the home network, and allowing Python
         on Public would open it on every cafe or airport network too.
+
+        Since 2026-12-02 one sentence after discovery's reason says what
+        the search of this PC's own networks has done: switched off,
+        running, not run yet, found nothing (and where it looked), or
+        found a Drobo (see _network_search_sentence). `found_count` is
+        how many of that search's addresses this discovery was handed;
+        left out, it is how many are held now. _discover passes it,
+        because a search can finish while a poll's discovery runs, and
+        the list must say what that discovery tried.
+
+        Also since 2026-12-02 the firewall sentence names the mDNS
+        replies, not the search's: the network search's connections go
+        out, which the firewall allows. And the advice sends a person to
+        the router's list of connected devices for the address, because
+        once the agent's mDNS and its network search have both found
+        nothing, that list is the likeliest place left; the probe tool
+        stays named in a source tree, since it asks about every service
+        on the network, not only the Drobo's own.
         """
         return (
             "Could not find the Drobo automatically (tried "
-            + ", ".join(self._discovery_steps_tried(last_known_host))
-            + f"). {exc}\n"
+            + ", ".join(self._discovery_steps_tried(last_known_host,
+                                                    found_count))
+            + f"). {_as_sentence(str(exc))} "
+            + self._network_search_sentence() + "\n"
             "Check the Drobo is switched on and this PC is on the same "
             "network, and disconnect any VPN on this PC, which can hide "
             "the Drobo from the search. On Windows, the firewall can also "
-            "block the search's replies to Python: in Windows Security, "
+            "block the mDNS replies to Python: in Windows Security, "
             "open Firewall & network protection, then Allow an app "
             "through firewall, press Change settings, and tick Private, "
             "never Public, for Python (python.exe; for an installed "
             "copy, the one in the Drobo Dashboard REBORN folder). If all "
-            "of that is so, this network may block the search (mDNS): "
-            "type the Drobo's address in the app or the browser "
-            "dashboard, which skips the search altogether, or set "
-            '"host": "<drobo-ip>" in the "drobo" block of '
-            f"{self.config_file_display}."
+            "of that is so, this network may block mDNS: your router's "
+            "list of connected devices shows the Drobo's address. Type "
+            "it in the app or the browser dashboard, which skips the "
+            'search altogether, or set "host": "<drobo-ip>" in the '
+            f'"drobo" block of {self.config_file_display}.'
             + self._probe_tool_hint()
         )
 
@@ -1730,26 +2040,39 @@ class Drobo5NDriver(DroboDriver):
         is no tools folder beside the agent (an installed copy)."""
         if not os.path.isfile(PROBE_TOOL_PATH):
             return ""
-        return " To find its address:  py tools/drobo_probe.py mdns"
+        return (" Or list everything on this network that answers mDNS, "
+                "not only the Drobo's own service:  "
+                "py tools/drobo_probe.py mdns")
 
-    def _discovery_steps_tried(self, last_known_host: str) -> list[str]:
+    def _discovery_steps_tried(self, last_known_host: str,
+                               found_count: int | None = None) -> list[str]:
         """
-        What discovery tried, in the order discovery tries it
-        (discovery._gather_candidates): typed addresses, mDNS, hostname,
-        last-known IP, subnet sweep. Until 2026-11-02 the message put
-        mDNS ahead of the typed addresses.
+        What the quick search tried, in the order it tries it
+        (discovery._quick_steps): typed addresses, addresses the network
+        search found, the last-known IP, the hostname, mDNS. Every one
+        of them was tried whenever this message is written, because the
+        search stops early only when it finds the Drobo. The network
+        search is described in a sentence of its own.
+
+        Until 2026-11-02 the message put mDNS ahead of the typed
+        addresses, and until 2026-12-02 it listed mDNS ahead of the
+        hostname and the last-known IP, then the subnet sweep.
         """
         steps = []
         if self.manual_discovery_ips:
             steps.append(f"{len(self.manual_discovery_ips)} "
                          "manually-added address(es)")
-        steps.append("mDNS")
-        if self.hostname:
-            steps.append(f"hostname {self.hostname!r}")
+        if found_count is None:
+            with self._network_search_state_lock:
+                found_count = len(self._found_by_network_search)
+        if found_count:
+            steps.append(f"{found_count} address(es) the network search "
+                         "found")
         if last_known_host:
             steps.append(f"last-known IP {last_known_host!r}")
-        if self.discovery_sweep_enabled:
-            steps.append("subnet sweep")
+        if self.hostname:
+            steps.append(f"hostname {self.hostname!r}")
+        steps.append("mDNS")
         return steps
 
     @staticmethod
@@ -1772,6 +2095,42 @@ class Drobo5NDriver(DroboDriver):
             flush=True,
         )
 
+    @staticmethod
+    def _print_discovered(verified: discovery.VerificationResult) -> None:
+        """
+        Say where discovery found the Drobo and which way: the line a
+        tester reads to report how it was found ("via mdns", "via
+        sweep"...). Printed at start-up, and since 2026-12-02 also when
+        a poll finds the Drobo at an address other than the last one,
+        so it is there whichever way found it.
+        """
+        print(
+            f"[drobo5n] discovered "
+            f"{verified.candidate.host}:{verified.candidate.port} "
+            f"via {verified.candidate.source} -- "
+            f"{verified.identity.get('name', '?')} "
+            f"(esa_id={verified.identity['esa_id']})",
+            flush=True,
+        )
+
+    def _discover_during_poll(self) -> discovery.VerificationResult:
+        """
+        _discover() for a poll: says so when the Drobo turned up at a
+        new address, and starts the network search when only another
+        Drobo answered -- the case where ours may have moved and a
+        stranger took its old address. The refusal itself goes on
+        unchanged.
+        """
+        previous_host = self._resolved_host
+        try:
+            verified = self._discover()
+        except discovery.IdentityMismatchError:
+            self._start_network_search_if_due()
+            raise
+        if verified.candidate.host != previous_host:
+            self._print_discovered(verified)
+        return verified
+
     def connect(self) -> None:
         """
         Reach the device once at startup: by discovery in auto mode,
@@ -1780,17 +2139,15 @@ class Drobo5NDriver(DroboDriver):
         A configured address is checked against expected_esa_id when
         one is set, so a static IP that now belongs to another device
         is refused at startup rather than trusted.
+
+        Finding nothing starts the network search (see _discover).
+        Meeting only another Drobo does not: the agent stops at
+        start-up on that, and --once reports it and returns, so a
+        search started then would only print into a process that is
+        ending.
         """
         if self._uses_auto_discovery:
-            verified = self._discover()
-            print(
-                f"[drobo5n] discovered "
-                f"{verified.candidate.host}:{verified.candidate.port} "
-                f"via {verified.candidate.source} -- "
-                f"{verified.identity.get('name', '?')} "
-                f"(esa_id={verified.identity['esa_id']})",
-                flush=True,
-            )
+            self._print_discovered(self._discover())
             return
 
         # Explicit IP: identical to the original behaviour by default.
@@ -1861,7 +2218,7 @@ class Drobo5NDriver(DroboDriver):
             # connect() was never called (or auto mode hasn't resolved
             # yet): discover now rather than failing with "no host
             # configured".
-            verified = self._discover()
+            verified = self._discover_during_poll()
             host, port = verified.candidate.host, verified.candidate.port
 
         try:
@@ -1886,7 +2243,7 @@ class Drobo5NDriver(DroboDriver):
         Drobo, refusing it if that greeting names another serial (a
         device swapped in between discovery's read and this one).
         """
-        verified = self._discover()
+        verified = self._discover_during_poll()
         host, port = verified.candidate.host, verified.candidate.port
         snapshot = esatm.read_snapshot(host, port, self.timeout_seconds)
         if not self._is_pinned_drobo(snapshot):
@@ -1904,9 +2261,10 @@ class Drobo5NDriver(DroboDriver):
         Drobo `esa_id` at `host`, without changing this driver.
 
         With automatic discovery the address goes first in
-        manual_discovery_ips, which discovery tries before mDNS, and
-        "host" is left as "auto", so a Drobo that later moves is still
-        found by mDNS; addresses typed earlier stay after it. With a
+        manual_discovery_ips, which discovery tries first, and "host"
+        is left as "auto", so a Drobo that later moves is still looked
+        for by mDNS and the network search; addresses typed earlier
+        stay after it. With a
         fixed "host" that address is replaced, because a fixed address
         is the one connect() dials and the old one would win at the
         next start. Either way the serial is pinned in expected_esa_id,
@@ -1946,7 +2304,10 @@ class Drobo5NDriver(DroboDriver):
         the two-Drobo picker opened whichever Drobo the agent already
         had. Taken under _reading_lock so a poll under way finishes
         first; the cached command-port readings are emptied when the
-        serial changes, since they describe the previous Drobo.
+        serial changes, since they describe the previous Drobo. What
+        the network search found is forgotten too, and a search still
+        running when this happens keeps its result for the picker but
+        hands no address to the next poll.
         """
         settings = self.drobo_settings_for(host, esa_id)
         with self._reading_lock:
@@ -1960,12 +2321,343 @@ class Drobo5NDriver(DroboDriver):
             self._resolved_host = host
             self._resolved_port = self.port
             self.answering_as_another_drobo = False
+            self._note_drobo_read(drobo_changed=True)
 
     def _is_pinned_drobo(self, snapshot: Snapshot) -> bool:
         """True when no serial is pinned yet, or the greeting carries
         the pinned one."""
         return (not self._known_esa_id
                 or snapshot.device.serial == self._known_esa_id)
+
+    # -- the search of this PC's own networks --------------------------
+
+    def _init_network_search_state(self) -> None:
+        """
+        The network search's state: one search at a time, background or
+        asked for by a person, never run under _reading_lock, so a poll
+        takes no longer than the quick search and a change of Drobo
+        never waits for it. Nothing touches the network here.
+
+        _monotonic is the clock its cadence runs on; tests replace it.
+        """
+        self._monotonic = _monotonic_seconds
+        self._network_search_state_lock = threading.Lock()
+        self._network_search_run_lock = threading.Lock()
+        self._network_search_thread: threading.Thread | None = None
+        self._network_search_running = False
+        self._network_search_finished_at: float | None = None
+        self._network_search_result: (
+            discovery.NetworkSearchResult | None) = None
+        # The Drobos the last search found that the next poll tries
+        # first: ours by the serial pinned when the search ended, or
+        # every Drobo of the step that stopped it while none is pinned.
+        # Kept in memory only, never written to config.json.
+        self._found_by_network_search: list[discovery.Candidate] = []
+        self._drobo_found_since_network_search = False
+        # Bumped by watch_drobo_at: a search that ends after a change of
+        # Drobo hands no address to the next poll.
+        self._network_search_generation = 0
+        # Whether a search may come NETWORK_SEARCH_MIN_GAP_SECONDS after
+        # the last one once the Drobo was read and lost again: see
+        # _update_soon_search_rule.
+        self._search_soon_after_loss = True
+        self._closing = threading.Event()
+
+    def _note_drobo_read(self, drobo_changed: bool) -> None:
+        """
+        The Drobo was read (or chosen): what the network search found
+        has done its job, and the next search after a loss may come
+        sooner. A change of Drobo also retires any search under way.
+        """
+        with self._network_search_state_lock:
+            self._drobo_found_since_network_search = True
+            self._found_by_network_search = []
+            if drobo_changed:
+                self._network_search_generation += 1
+
+    def _network_search_due(self, now_seconds: float) -> bool:
+        """
+        Whether a background search may start now (state lock held):
+        never run yet; or NETWORK_SEARCH_INTERVAL_SECONDS have passed;
+        or the Drobo was read since the last run, the one-minute path
+        is on (_update_soon_search_rule), and
+        NETWORK_SEARCH_MIN_GAP_SECONDS have passed.
+        """
+        if self._network_search_finished_at is None:
+            return True
+        waited_seconds = now_seconds - self._network_search_finished_at
+        if waited_seconds >= self.NETWORK_SEARCH_INTERVAL_SECONDS:
+            return True
+        return (self._drobo_found_since_network_search
+                and self._search_soon_after_loss
+                and waited_seconds >= self.NETWORK_SEARCH_MIN_GAP_SECONDS)
+
+    def _network_search_busy(self) -> bool:
+        """True while a search runs or its thread is alive (state lock
+        held)."""
+        search_thread = self._network_search_thread
+        return self._network_search_running or (
+            search_thread is not None and search_thread.is_alive())
+
+    def _start_network_search_if_due(self) -> None:
+        """
+        Start the network search on a daemon thread when it is switched
+        on, the driver is not closing, none is running, and one is due.
+        Returns at once: the poll that called it never waits.
+        """
+        if not self.discovery_sweep_enabled or self._closing.is_set():
+            return
+        with self._network_search_state_lock:
+            if (self._network_search_busy()
+                    or not self._network_search_due(self._monotonic())):
+                return
+            self._network_search_thread = threading.Thread(
+                target=self._run_background_network_search,
+                name="drobo-network-search", daemon=True)
+            self._network_search_thread.start()
+
+    def _run_background_network_search(self) -> None:
+        """
+        The background thread's work: one search, unless a person's
+        search ran while this thread waited its turn and made it no
+        longer due.
+        """
+        with self._network_search_run_lock:
+            with self._network_search_state_lock:
+                still_due = self._network_search_due(self._monotonic())
+            if still_due:
+                self._run_network_search(person_asked=False)
+
+    def _run_network_search(
+        self, person_asked: bool, time_budget_seconds: float | None = None,
+        earlier_result: discovery.NetworkSearchResult | None = None,
+    ) -> discovery.NetworkSearchResult | None:
+        """
+        One search, run with _network_search_run_lock held; None when
+        the driver is closing. It looks for the serial pinned when it
+        starts and skips what `earlier_result` tried, and prints one
+        summary line (_print_network_search_summary).
+        """
+        if self._closing.is_set():
+            return None
+        with self._network_search_state_lock:
+            wanted_esa_id = self._known_esa_id
+            generation = self._network_search_generation
+            ran_after_loss = (self._drobo_found_since_network_search
+                              and not person_asked)
+            self._network_search_running = True
+            self._drobo_found_since_network_search = False
+        started_at = _monotonic_seconds()
+        try:
+            search_result = discovery.search_networks(
+                port=self.port, wanted_esa_id=wanted_esa_id,
+                person_asked=person_asked,
+                already_probed=(earlier_result.probed_addresses
+                                if earlier_result else frozenset()),
+                time_budget_seconds=time_budget_seconds,
+                cancel_event=self._closing)
+        except BaseException:
+            self._end_network_search_run(None, generation)
+            raise
+        stored_result = _merged_search_results(earlier_result, search_result)
+        self._end_network_search_run(stored_result, generation,
+                                     ran_after_loss)
+        if not self._closing.is_set():
+            self._print_network_search_summary(
+                stored_result, _monotonic_seconds() - started_at)
+        return stored_result
+
+    def _print_network_search_summary(
+        self, search_result: discovery.NetworkSearchResult,
+        duration_seconds: float,
+    ) -> None:
+        """
+        The search's one line, on stderr: --once prints its reading on
+        stdout, and nothing there when it takes none.
+
+        Written in a single call, newline included. print() writes the
+        text and its newline separately, and this line comes from the
+        search's own thread, so another thread's line could land between
+        the two in the agent window or a log, splitting both lines.
+        Under pythonw stderr is None and print() writes nothing.
+        """
+        summary_line = _network_search_summary(
+            search_result, self._known_esa_id, duration_seconds)
+        print(summary_line + "\n", end="", file=sys.stderr, flush=True)
+
+    def _end_network_search_run(
+        self, search_result: discovery.NetworkSearchResult | None,
+        generation: int, ran_after_loss: bool = False,
+    ) -> None:
+        """
+        Record that a run ended, and what it found. What the next poll
+        tries first is chosen by the serial pinned NOW, because a poll
+        may have paired with a Drobo while the search ran; after a
+        change of Drobo (another generation) it hands over nothing and
+        leaves the one-minute path as it was.
+        """
+        with self._network_search_state_lock:
+            self._network_search_running = False
+            self._network_search_finished_at = self._monotonic()
+            if search_result is None:
+                return
+            self._network_search_result = search_result
+            if generation != self._network_search_generation:
+                return
+            self._found_by_network_search = self._drobos_to_try_next(
+                search_result)
+            self._update_soon_search_rule(ran_after_loss)
+
+    def _update_soon_search_rule(self, ran_after_loss: bool) -> None:
+        """
+        Whether the next search after a loss may come
+        NETWORK_SEARCH_MIN_GAP_SECONDS after this one (state lock held).
+
+        A search that found the Drobo somewhere other than where it was
+        last read turns that on: the Drobo moved, and this is how it is
+        found again. A search that ran after a loss and found it nowhere
+        new turns it off. A Drobo that keeps coming back at its own
+        address -- a link that flaps, a 5N slowed by a rebuild -- is not
+        moving, and a search a minute would cost it up to 1024
+        connections a minute for nothing. The ten-minute cadence still
+        holds, so a Drobo that moves later is looked for within ten
+        minutes, or at once when the last search is older than that.
+        """
+        found_somewhere_new = any(
+            candidate.host != self._resolved_host
+            for candidate in self._found_by_network_search)
+        if found_somewhere_new:
+            self._search_soon_after_loss = True
+        elif ran_after_loss:
+            self._search_soon_after_loss = False
+
+    def _drobos_to_try_next(
+        self, search_result: discovery.NetworkSearchResult,
+    ) -> list[discovery.Candidate]:
+        """
+        The search's Drobos the next poll may try (state lock held):
+        those with the pinned serial, or every one while nothing is
+        pinned -- all of them from the step that stopped the search,
+        which stops at the first Drobo when it looks for any. A
+        stranger is never handed to a poll.
+        """
+        return [seen.candidate for seen in search_result.drobos
+                if not self._known_esa_id
+                or seen.identity.get("esa_id") == self._known_esa_id]
+
+    def search_networks_for_person(
+        self,
+    ) -> discovery.NetworkSearchResult | None:
+        """
+        The network search for the app's picker, at once (steps d to g),
+        or None when it is switched off or the driver is closing.
+
+        Waits for a search already running rather than starting a
+        second, at most PERSON_SEARCH_MAX_SECONDS; if it cannot get its
+        turn by then, the last result answers (or None). A search that
+        ended under PERSON_SEARCH_REUSE_SECONDS ago answers instead of a
+        new one when it saw a Drobo or was itself asked for by a person;
+        otherwise the new one skips what it tried and spends its time
+        further out. Never longer than PERSON_SEARCH_MAX_SECONDS plus
+        one greeting read.
+        """
+        if not self.discovery_sweep_enabled or self._closing.is_set():
+            return None
+        asked_at = _monotonic_seconds()
+        if not self._network_search_run_lock.acquire(
+                timeout=self.PERSON_SEARCH_MAX_SECONDS):
+            with self._network_search_state_lock:
+                return self._network_search_result
+        try:
+            return self._search_for_person_holding_lock(
+                _monotonic_seconds() - asked_at)
+        finally:
+            self._network_search_run_lock.release()
+
+    def _search_for_person_holding_lock(
+        self, waited_seconds: float,
+    ) -> discovery.NetworkSearchResult | None:
+        """search_networks_for_person's work, its turn already had."""
+        with self._network_search_state_lock:
+            last_result = self._network_search_result
+            recent_result = self._recent_network_search_result()
+        if recent_result is not None and (recent_result.drobos
+                                          or recent_result.person_asked):
+            return recent_result
+        seconds_left = self.PERSON_SEARCH_MAX_SECONDS - waited_seconds
+        if seconds_left < self.PERSON_SEARCH_MIN_SECONDS:
+            return last_result
+        return self._run_network_search(
+            person_asked=True, time_budget_seconds=seconds_left,
+            earlier_result=recent_result)
+
+    def _recent_network_search_result(
+        self,
+    ) -> discovery.NetworkSearchResult | None:
+        """The last result when its run ended under
+        PERSON_SEARCH_REUSE_SECONDS ago, else None (state lock held)."""
+        if self._network_search_finished_at is None:
+            return None
+        if (self._monotonic() - self._network_search_finished_at
+                >= self.PERSON_SEARCH_REUSE_SECONDS):
+            return None
+        return self._network_search_result
+
+    def wait_for_network_search(
+        self, timeout_seconds: float | None = None,
+    ) -> bool:
+        """
+        For --once, which has no poll loop to hand the search to: wait
+        for the background search connect() started, at most
+        NETWORK_SEARCH_WAIT_SECONDS. True when one ran and finished.
+        """
+        with self._network_search_state_lock:
+            search_thread = self._network_search_thread
+        if search_thread is None:
+            return False
+        search_thread.join(timeout=(self.NETWORK_SEARCH_WAIT_SECONDS
+                                    if timeout_seconds is None
+                                    else timeout_seconds))
+        return not search_thread.is_alive()
+
+    def _network_search_sentence(self) -> str:
+        """
+        The not-found message's sentence about the network search. It
+        changes only when the search's state does, not from poll to
+        poll, because the "cannot reach" alert is updated in place.
+        After a one-off reading (one_reading_only) it promises nothing
+        only a running agent does: --once ends instead.
+        """
+        if not self.discovery_sweep_enabled:
+            return ("The search of this PC's own networks is switched off "
+                    '("discovery_sweep": false in '
+                    f"{self.config_file_display}).")
+        with self._network_search_state_lock:
+            busy = self._network_search_busy()
+            search_result = self._network_search_result
+            found_since = self._drobo_found_since_network_search
+            soon_after_loss = self._search_soon_after_loss
+        if busy:
+            return _running_search_sentence(self.one_reading_only)
+        if search_result is None:
+            return "A search of this PC's own networks has not run yet."
+        if found_since and not self.one_reading_only:
+            return _next_search_sentence(soon_after_loss)
+        return _finished_search_sentence(search_result, self._known_esa_id,
+                                         self.one_reading_only)
+
+    def close(self) -> None:
+        """
+        Stop the network search: no new search starts, a running one
+        stops taking addresses, and this waits for it at most
+        NETWORK_SEARCH_JOIN_SECONDS -- its threads are daemons, so an
+        exiting agent never waits for more.
+        """
+        self._closing.set()
+        with self._network_search_state_lock:
+            search_thread = self._network_search_thread
+        if search_thread is not None:
+            search_thread.join(timeout=self.NETWORK_SEARCH_JOIN_SECONDS)
 
     def _apply_cached_uptime(self, snapshot: Snapshot) -> None:
         """

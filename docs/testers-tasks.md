@@ -160,10 +160,15 @@ reading them, since that window is not masked.
 
 **What to do, from a copy of the repository:** `py tools/drobo_probe.py mdns`
 and then `py agent/run_agent.py --once`. Both are read-only. Report the model,
-firmware, and whether the status document parsed cleanly. If `--once` can
-read no Drobo, it says why in a few lines, starting
-`[agent] no reading taken:`, and stops; report those lines instead. Read them
-first: like a reading, they can name your Drobo's serial and its address.
+firmware, and whether the status document parsed cleanly. When mDNS finds
+nothing, `--once` also waits for the agent's search of this PC's own networks
+(up to about half a minute), and it prints which way found the Drobo, in a
+line starting `[drobo5n] discovered`: report the word after `via` in it
+(`mdns`, `sweep`, ...), not the rest of the line, which names the Drobo,
+its address and its serial. If `--once` can read no Drobo, it says why in a
+few lines, starting `[agent] no reading taken:`, and stops; report those
+lines instead. Read them first: like a reading, they can name your Drobo's
+serial and its address.
 
 **Also useful, from any Drobo:** if any bay that holds a disk shows a warning
 with "disk state code 0 (not seen on a healthy disk)", please report it with

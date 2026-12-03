@@ -77,13 +77,45 @@ Until 2026-09-26 the agent exited instead when automatic discovery found
 nothing -- and since this task has no window and no restart, a PC that booted
 first ran no monitoring at all.
 
+**How it looks for the Drobo** (since 2026-12-02). Every poll that cannot
+find it tries, in this order, the addresses it knows (any typed in the app
+or saved in `config.json`, then any its network search found, then the last
+one that worked), the `hostname` if one is set, and mDNS, asked on every
+network adapter. When none of those finds it, the agent also searches this
+PC's own networks, on its own thread so the dashboard is never held up: the
+devices this PC already knows of, then the rest of its own network (a /24),
+then other private networks of this PC's that have devices on them, and only
+when you open the app's picker, the rest of a wider network. That search
+runs at the first miss, then at most every ten minutes while the Drobo is
+missing -- a minute after the last one if the Drobo was found and lost again,
+unless a search right after a loss found it nowhere new, as with a link that
+keeps dropping. It touches only private addresses, never more than 1024 in
+one run, and does to each exactly what a reading does to the Drobo: it
+connects to port 5000 and reads what is sent, writing nothing. It is on by
+default; set `"discovery_sweep": false` in the `"drobo"` block on a laptop
+that joins networks you do not own, where those connection attempts could
+look like a port scan. A fixed `"host"` does not switch it off: when that
+address stops answering, the agent looks for the Drobo the same way, this
+search included, so it can follow a Drobo whose address changed;
+`"discovery_sweep": false` keeps it to the addresses it knows, the hostname
+and mDNS. Only `false` or `0`, or the words `"false"`, `"0"`, `"no"` or `"off"`
+in any case, switch it off; a missing line, `null` or anything else
+leaves it on. Nothing it finds is written to `config.json`, so a start with no
+address saved there searches again (one search of up to about 20 seconds,
+alongside the dashboard). An address saved there --
+the one the app's Connect saves in `manual_discovery_ips`, or a `"host"` --
+is what lets a start find the Drobo straight away with no search at all.
+None of this has yet been seen working on a real network: every Drobo found
+so far was found at an address it was given.
+
 If it never finds the Drobo although both are on the same network with no
 VPN, the Windows firewall may be blocking the search's replies to Python: in
 Windows Security, open Firewall & network protection, then Allow an app
 through firewall, press Change settings, and tick **Private**, never Public,
 for the Python that runs the agent (`pythonw.exe` for this task, `python.exe`
-in a terminal). Typing the Drobo's address in the app or the browser
-dashboard skips the search altogether.
+in a terminal). That is about mDNS: the search of this PC's networks uses
+ordinary outgoing connections, which the firewall allows. Typing the Drobo's
+address in the app or the browser dashboard skips the search altogether.
 
 What still stops it at start-up is a device that answers but is provably not
 your Drobo (a different serial from the `expected_esa_id` in `config.json`),

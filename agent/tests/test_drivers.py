@@ -23,13 +23,17 @@ socket. Covers the things that make these methods worth pinning down:
 
     py test_drivers.py
 """
+import contextlib
+import io
 import os
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from drobo_agent import api  # noqa: E402
+from drobo_agent import config  # noqa: E402
 from drobo_agent import drivers  # noqa: E402
 from drobo_agent.models import (  # noqa: E402
     SEVERITY_CRITICAL, SEVERITY_WARNING, STATE_FAILED, STATE_WARNING,
@@ -39,6 +43,13 @@ from drobo_nasd import discovery as nasd_discovery  # noqa: E402
 from drobo_nasd import esatm as nasd_esatm  # noqa: E402
 from drobo_nasd import eventlog as nasd_eventlog  # noqa: E402
 from drobo_nasd import sysinfo as nasd_sysinfo  # noqa: E402
+
+# The driver's search of this PC's own networks prints its one line on
+# stderr, from its own thread, in one write. With stdout written a whole
+# line at a time too (not write-through, which PYTHONUNBUFFERED sets)
+# every check's line reaches a shared log whole, so a count of "  PASS"
+# lines (CI makes one) is the same on every run.
+sys.stdout.reconfigure(line_buffering=True, write_through=False)
 
 failures = []
 
@@ -70,6 +81,25 @@ def _eventlog_quiet(host, esa_id, port=None, timeout=8.0):
 
 
 nasd_eventlog.get_event_log = _eventlog_quiet
+
+# Every keyword-argument call the driver made to the network search.
+_network_search_calls = []
+
+
+def _network_search_quiet(**kwargs):
+    """File-wide default, like _eventlog_quiet: since 2026-12-02 a
+    driver whose discovery finds nothing starts a search of this PC's
+    own networks, and several sections below make discovery find
+    nothing -- without this stub each of them would start a REAL search
+    of whatever network this suite runs on. Records the call and finds
+    nothing."""
+    _network_search_calls.append(kwargs)
+    return nasd_discovery.NetworkSearchResult(
+        drobos=[], steps=[], probed_addresses=frozenset(),
+        person_asked=kwargs.get("person_asked", False))
+
+
+nasd_discovery.search_networks = _network_search_quiet
 
 
 def make_answering_sysinfo(calls, temperature_c, uptime_seconds):
@@ -869,6 +899,9 @@ check("-- with a figure above zero",
 
 # The "cannot reach" alert lists what discovery tried. Until 2026-11-02
 # it put mDNS ahead of the typed addresses, which discovery tries first.
+# Since 2026-12-02 the known addresses come before the hostname and
+# mDNS, and the search of this PC's own networks has a sentence of its
+# own after discovery's reason.
 print("\n== the not-found message lists the search in discovery's order ==")
 ordered_driver = drivers.Drobo5NDriver({
     "host": "auto", "hostname": "drobo.local",
@@ -876,10 +909,12 @@ ordered_driver = drivers.Drobo5NDriver({
 not_found_text = ordered_driver._not_found_message(
     "192.0.2.7", LookupError("x"))
 tried_positions = [not_found_text.find(step) for step in (
-    "manually-added", "mDNS", "hostname", "last-known", "subnet sweep")]
-check("typed addresses, mDNS, hostname, last-known IP, sweep, in that order",
+    "manually-added", "last-known", "hostname", "mDNS",
+    "this PC's own networks")]
+check("typed addresses, last-known IP, hostname, mDNS, then this PC's "
+      "own networks, in that order",
       -1 not in tried_positions and tried_positions == sorted(tried_positions),
-      not_found_text.split(")")[0])
+      not_found_text.split("\n")[0])
 plain_driver = drivers.Drobo5NDriver({"host": "auto"})
 plain_text = plain_driver._not_found_message("", LookupError("x"))
 check("-- and with nothing extra configured it says it tried mDNS",
@@ -907,6 +942,484 @@ check("-- never on Public",
       and "tick Public" not in plain_text, plain_text)
 check("-- and that typing the address skips the search",
       "skips the search altogether" in plain_text, plain_text)
+check("-- says the firewall blocks the mDNS replies, not the network "
+      "search's connections, and sends a person to the router's list of "
+      "devices for the address",
+      "block the mDNS replies to Python" in plain_text
+      and "router's list of connected devices" in plain_text, plain_text)
+
+
+# Since 2026-12-02 a driver that finds nothing searches this PC's own
+# networks, on its own thread: at the first miss, then at most every
+# ten minutes, sooner after the Drobo was found and lost again, and at
+# once when the app's picker asks. Nothing below reaches a network:
+# search_networks is the file-wide stub or a fake built here, and
+# resolve is faked.
+class _SteppedClock:
+    """The driver's search clock, moved by hand."""
+
+    def __init__(self, now_seconds):
+        self.now_seconds = now_seconds
+
+    def __call__(self):
+        return self.now_seconds
+
+
+def _miss(driver):
+    """One discovery that finds nothing, as a poll or connect() meets
+    it; the not-found message, or "" if nothing was raised."""
+    try:
+        driver._discover()
+    except drivers.DroboNotFoundError as exc:
+        return str(exc)
+    return ""
+
+
+def _searching_driver(drobo_section=None):
+    """A real driver set to discover, on a clock moved by hand."""
+    driver = drivers.Drobo5NDriver(drobo_section or {"host": "auto"})
+    driver._monotonic = _SteppedClock(50_000.0)
+    return driver
+
+
+def _join_searches_still_running():
+    """
+    Wait for every search thread earlier sections started: a poll that
+    meets a stranger or finds nothing starts one, and one that runs a
+    moment late would land in the next section's count of searches.
+    """
+    for running_thread in threading.enumerate():
+        if running_thread.name == "drobo-network-search":
+            running_thread.join(5)
+
+
+def _result_seeing(*seen_drobos, person_asked=False, steps=None):
+    """A search result that saw these (host, esa_id, name) Drobos."""
+    return nasd_discovery.NetworkSearchResult(
+        drobos=[nasd_discovery.SeenDrobo(
+            nasd_discovery.Candidate(host, 5000, "sweep"),
+            {"esa_id": esa_id, "name": name})
+            for host, esa_id, name in seen_drobos],
+        steps=steps or [], probed_addresses=frozenset(),
+        person_asked=person_asked)
+
+
+nasd_discovery.resolve = _resolve_raising(LookupError("nothing answered"))
+_join_searches_still_running()
+try:
+    print("\n== the network search: when it runs ==")
+    _search_released = threading.Event()
+
+    def _search_blocking_until_released(**kwargs):
+        _network_search_calls.append(kwargs)
+        _search_released.wait(5)
+        return _result_seeing()
+
+    nasd_discovery.search_networks = _search_blocking_until_released
+    cadence_driver = _searching_driver()
+    calls_before = len(_network_search_calls)
+    miss_started_at = time.monotonic()
+    _miss(cadence_driver)
+    miss_seconds = time.monotonic() - miss_started_at
+    _search_released.set()
+    cadence_driver.wait_for_network_search(5)
+    nasd_discovery.search_networks = _network_search_quiet
+    check("the first miss starts one network search",
+          len(_network_search_calls) == calls_before + 1,
+          _network_search_calls[calls_before:])
+    check("-- and returns at once, without waiting for it",
+          miss_seconds < 1.0, round(miss_seconds, 2))
+    check("-- which looks for the serial pinned, on this driver's port, "
+          "and stops when the driver closes",
+          _network_search_calls[-1].get("port") == 5000
+          and _network_search_calls[-1].get("person_asked") is False
+          and _network_search_calls[-1].get("cancel_event")
+          is cadence_driver._closing, _network_search_calls[-1])
+    cadence_driver._monotonic.now_seconds += 60
+    calls_before = len(_network_search_calls)
+    _miss(cadence_driver)
+    cadence_driver.wait_for_network_search(5)
+    check("another miss a minute later starts none",
+          len(_network_search_calls) == calls_before,
+          _network_search_calls[calls_before:])
+    cadence_driver._monotonic.now_seconds += 541
+    _miss(cadence_driver)
+    cadence_driver.wait_for_network_search(5)
+    check("-- one 601 seconds after the last ended starts one",
+          len(_network_search_calls) == calls_before + 1,
+          _network_search_calls[calls_before:])
+
+    found_then_lost_driver = _searching_driver()
+    _miss(found_then_lost_driver)
+    found_then_lost_driver.wait_for_network_search(5)
+    found_then_lost_driver._remember_working_address(ESA_ID, HOST, 5000)
+    calls_before = len(_network_search_calls)
+    found_then_lost_driver._monotonic.now_seconds += 30
+    _miss(found_then_lost_driver)
+    found_then_lost_driver.wait_for_network_search(5)
+    check("found and then lost: 30 seconds after the last search, none "
+          "starts", len(_network_search_calls) == calls_before,
+          _network_search_calls[calls_before:])
+    found_then_lost_driver._monotonic.now_seconds += 31
+    _miss(found_then_lost_driver)
+    found_then_lost_driver.wait_for_network_search(5)
+    check("-- 61 seconds after it, one does",
+          len(_network_search_calls) == calls_before + 1,
+          _network_search_calls[calls_before:])
+
+    print("\n== the network search: switched off, and on by default ==")
+    for switched_off_value in (False, "false", "OFF", 0):
+        off_driver = _searching_driver(
+            {"host": "auto", "discovery_sweep": switched_off_value})
+        calls_before = len(_network_search_calls)
+        off_message = _miss(off_driver)
+        off_driver.wait_for_network_search(5)
+        check(f"discovery_sweep {switched_off_value!r}: no search starts",
+              len(_network_search_calls) == calls_before
+              and off_driver.discovery_sweep_enabled is False,
+              _network_search_calls[calls_before:])
+        check(f"-- {switched_off_value!r}: the picker's search is not run "
+              "either", off_driver.search_networks_for_person() is None)
+        check(f"-- {switched_off_value!r}: the message says it is "
+              "switched off, and where",
+              'switched off ("discovery_sweep": false in config.json)'
+              in off_message, off_message)
+    check("the shipping default turns it on",
+          config.DEFAULTS["drobo"].get("discovery_sweep") is True,
+          config.DEFAULTS["drobo"])
+    check("-- and so does a drobo block that leaves it out",
+          drivers.Drobo5NDriver({"host": "auto"}).discovery_sweep_enabled
+          is True)
+    check("-- and a value that is not a switch keeps the default",
+          drivers.Drobo5NDriver(
+              {"host": "auto", "discovery_sweep": "perhaps"}
+          ).discovery_sweep_enabled is True)
+
+    print("\n== the network search: when a person asks ==")
+    person_driver = _searching_driver()
+    calls_before = len(_network_search_calls)
+    first_person_result = person_driver.search_networks_for_person()
+    check("a person's search runs at once, with the wider step",
+          len(_network_search_calls) == calls_before + 1
+          and _network_search_calls[-1].get("person_asked") is True
+          and first_person_result is not None
+          and first_person_result.person_asked is True,
+          _network_search_calls[calls_before:])
+    person_driver._monotonic.now_seconds += 10
+    second_person_result = person_driver.search_networks_for_person()
+    check("-- asked again ten seconds later, it answers from that search",
+          len(_network_search_calls) == calls_before + 1
+          and second_person_result is first_person_result,
+          _network_search_calls[calls_before:])
+
+    _background_started = threading.Event()
+    _background_released = threading.Event()
+
+    def _background_search_seeing_ours(**kwargs):
+        _network_search_calls.append(kwargs)
+        _background_started.set()
+        _background_released.wait(5)
+        return _result_seeing(("192.0.2.30", ESA_ID, "TestDrobo"))
+
+    nasd_discovery.search_networks = _background_search_seeing_ours
+    waiting_driver = _searching_driver(
+        {"host": "auto", "expected_esa_id": ESA_ID})
+    calls_before = len(_network_search_calls)
+    _miss(waiting_driver)
+    # The person asks once the background search is under way, so it is
+    # that search the person's waits for.
+    _background_started.wait(5)
+    person_answers = []
+    person_thread = threading.Thread(
+        target=lambda: person_answers.append(
+            waiting_driver.search_networks_for_person()), daemon=True)
+    person_thread.start()
+    time.sleep(0.3)
+    check("while a background search runs, a person's search waits for "
+          "it", person_thread.is_alive() and person_answers == [])
+    _background_released.set()
+    person_thread.join(5)
+    check("-- and answers with it, starting no second search",
+          len(_network_search_calls) == calls_before + 1
+          and len(person_answers) == 1 and person_answers[0] is not None
+          and [seen.candidate.host for seen in person_answers[0].drobos]
+          == ["192.0.2.30"], (_network_search_calls[calls_before:],
+                              person_answers))
+    nasd_discovery.search_networks = _network_search_quiet
+
+    print("\n== the network search: what it found is tried first ==")
+
+    def _search_seeing_ours_and_a_stranger(**kwargs):
+        _network_search_calls.append(kwargs)
+        return _result_seeing(("192.0.2.30", ESA_ID, "TestDrobo"),
+                              ("192.0.2.31", STRANGER_ESA_ID, "OtherDrobo"))
+
+    nasd_discovery.search_networks = _search_seeing_ours_and_a_stranger
+    found_driver = _searching_driver(
+        {"host": "auto", "expected_esa_id": ESA_ID})
+    _miss(found_driver)
+    found_driver.wait_for_network_search(5)
+    nasd_discovery.search_networks = _network_search_quiet
+    resolve_calls = []
+
+    def _resolve_recording(**kwargs):
+        resolve_calls.append(kwargs)
+        raise LookupError("nothing answered")
+
+    nasd_discovery.resolve = _resolve_recording
+    found_message = _miss(found_driver)
+    tried_first = [candidate.host for candidate in
+                   resolve_calls[-1].get("found_candidates", [])]
+    check("the next discovery is handed what the search found, with our "
+          "serial", tried_first == ["192.0.2.30"], tried_first)
+    check("-- and is the quick search only: the network search never runs "
+          "inline, under the reading lock",
+          resolve_calls[-1].get("try_sweep") is False,
+          resolve_calls[-1].get("try_sweep"))
+    check("-- and never the stranger it also saw",
+          "192.0.2.31" not in tried_first, tried_first)
+    check("-- and the message says the search found the Drobo there",
+          "found the Drobo at 192.0.2.30" in found_message
+          and "1 address(es) the network search found" in found_message,
+          found_message)
+    # A search can end while a poll's discovery runs; that discovery was
+    # handed none of its addresses, and its message must not say it was.
+    handed_none_message = found_driver._not_found_message(
+        "", LookupError("x"), found_count=0)
+    check("-- but a discovery handed none of them does not claim to have "
+          "tried them",
+          "address(es) the network search found" not in handed_none_message,
+          handed_none_message.split("\n")[0])
+    found_driver._remember_working_address(ESA_ID, "192.0.2.30", 5000)
+    check("-- which is forgotten once the Drobo has been read",
+          found_driver._found_by_network_search == [],
+          found_driver._found_by_network_search)
+    nasd_discovery.resolve = _resolve_raising(LookupError("nothing answered"))
+
+    print("\n== the network search: one at a time ==")
+    _busy_search_released = threading.Event()
+
+    def _search_blocking_until_busy_released(**kwargs):
+        _network_search_calls.append(kwargs)
+        _busy_search_released.wait(5)
+        return _result_seeing()
+
+    nasd_discovery.search_networks = _search_blocking_until_busy_released
+    busy_driver = _searching_driver()
+    _miss(busy_driver)
+    first_search_thread = busy_driver._network_search_thread
+    busy_driver._monotonic.now_seconds += 601
+    _miss(busy_driver)
+    check("a miss while a search runs starts no second search thread, even "
+          "when one would otherwise be due",
+          busy_driver._network_search_thread is first_search_thread,
+          busy_driver._network_search_thread)
+    _busy_search_released.set()
+    busy_driver.wait_for_network_search(5)
+    nasd_discovery.search_networks = _network_search_quiet
+
+    print("\n== the network search: a change of Drobo while it runs ==")
+    # The change waits until the search is under way: a search whose
+    # thread starts only after a change looks for the Drobo chosen then,
+    # and what it finds is rightly handed on.
+    _change_search_started = threading.Event()
+    _change_search_released = threading.Event()
+
+    def _search_seeing_ours_once_released(**kwargs):
+        _network_search_calls.append(kwargs)
+        _change_search_started.set()
+        _change_search_released.wait(5)
+        return _result_seeing(("192.0.2.30", ESA_ID, "TestDrobo"))
+
+    nasd_discovery.search_networks = _search_seeing_ours_once_released
+    changed_driver = _searching_driver(
+        {"host": "auto", "expected_esa_id": ESA_ID})
+    _miss(changed_driver)
+    _change_search_started.wait(5)
+    changed_driver.watch_drobo_at("192.0.2.40", ESA_ID)
+    _change_search_released.set()
+    changed_driver.wait_for_network_search(5)
+    nasd_discovery.search_networks = _network_search_quiet
+    nasd_discovery.resolve = _resolve_recording
+    _miss(changed_driver)
+    nasd_discovery.resolve = _resolve_raising(LookupError("nothing answered"))
+    handed_after_change = [candidate.host for candidate in
+                           resolve_calls[-1].get("found_candidates", [])]
+    check("a search that ends after a change of Drobo hands the next poll "
+          "none of its addresses, though it saw that Drobo elsewhere",
+          handed_after_change == [], handed_after_change)
+    check("-- but keeps what it saw for the picker",
+          changed_driver._network_search_result is not None
+          and [seen.candidate.host for seen
+               in changed_driver._network_search_result.drobos]
+          == ["192.0.2.30"], changed_driver._network_search_result)
+
+    print("\n== the network search: a Drobo that keeps coming back ==")
+
+    def _search_seeing_ours_elsewhere(**kwargs):
+        _network_search_calls.append(kwargs)
+        return _result_seeing(("192.0.2.30", ESA_ID, "TestDrobo"))
+
+    flapping_driver = _searching_driver(
+        {"host": "auto", "expected_esa_id": ESA_ID})
+    flapping_driver._remember_working_address(ESA_ID, HOST, 5000)
+    calls_before = len(_network_search_calls)
+    _miss(flapping_driver)
+    flapping_driver.wait_for_network_search(5)
+    check("lost after a reading: a search starts at once",
+          len(_network_search_calls) == calls_before + 1,
+          _network_search_calls[calls_before:])
+    flapping_driver._remember_working_address(ESA_ID, HOST, 5000)
+    flapping_driver._monotonic.now_seconds += 61
+    flapping_message = _miss(flapping_driver)
+    flapping_driver.wait_for_network_search(5)
+    check("-- back at its own address and lost again a minute later: that "
+          "search found it nowhere new, so none starts",
+          len(_network_search_calls) == calls_before + 1,
+          _network_search_calls[calls_before:])
+    check("-- and the message says the next comes within 10 minutes",
+          "runs again within 10 minutes while the Drobo is missing."
+          in flapping_message, flapping_message)
+    nasd_discovery.search_networks = _search_seeing_ours_elsewhere
+    flapping_driver._monotonic.now_seconds += 540
+    _miss(flapping_driver)
+    flapping_driver.wait_for_network_search(5)
+    nasd_discovery.search_networks = _network_search_quiet
+    check("-- 601 seconds after the last search, one starts",
+          len(_network_search_calls) == calls_before + 2,
+          _network_search_calls[calls_before:])
+    flapping_driver._remember_working_address(ESA_ID, "192.0.2.30", 5000)
+    flapping_driver._monotonic.now_seconds += 61
+    _miss(flapping_driver)
+    flapping_driver.wait_for_network_search(5)
+    check("-- and once a search has found it somewhere new, one a minute "
+          "after a loss is back",
+          len(_network_search_calls) == calls_before + 3,
+          _network_search_calls[calls_before:])
+
+    print("\n== the network search: a one-off reading (--once) ==")
+    once_driver = _searching_driver(
+        {"host": "auto", "expected_esa_id": ESA_ID})
+    once_driver.one_reading_only = True
+    once_driver._network_search_finished_at = 50_000.0
+    once_driver._network_search_result = _result_seeing(steps=[
+        nasd_discovery.NetworkSearchStep("outward", ["10.0.0.0/24"], 248,
+                                         0, 4.1)])
+    once_text = once_driver._not_found_message("", LookupError("x"))
+    check("a one-off reading says where its search looked, and promises "
+          "no later search or reading",
+          "(10.0.0.0/24) found no Drobo." in once_text
+          and "runs again" not in once_text
+          and "next reading" not in once_text, once_text.split("\n")[0])
+    once_driver._network_search_running = True
+    once_text = once_driver._not_found_message("", LookupError("x"))
+    check("-- nor, while the search runs, a next reading",
+          "is running now" in once_text and "next reading" not in once_text,
+          once_text.split("\n")[0])
+
+    print("\n== the network search: close() stops it ==")
+    closed_driver = _searching_driver()
+    closed_driver.close()
+    calls_before = len(_network_search_calls)
+    _miss(closed_driver)
+    closed_driver.wait_for_network_search(5)
+    check("after close(), a miss starts no search",
+          len(_network_search_calls) == calls_before,
+          _network_search_calls[calls_before:])
+    check("-- and a person's search is not run",
+          closed_driver.search_networks_for_person() is None)
+
+    print("\n== the network search: what the not-found message says ==")
+    sentence_driver = _searching_driver(
+        {"host": "auto", "expected_esa_id": ESA_ID})
+
+    def _sentence_now():
+        return sentence_driver._not_found_message("", LookupError("x"))
+
+    check("not run yet", "has not run yet" in _sentence_now(),
+          _sentence_now())
+    sentence_driver._network_search_running = True
+    check("running", "is running now" in _sentence_now()
+          and "the next reading tries it first." in _sentence_now(),
+          _sentence_now())
+    sentence_driver._network_search_running = False
+    sentence_driver._network_search_finished_at = 50_000.0
+    sentence_driver._network_search_result = _result_seeing(steps=[
+        nasd_discovery.NetworkSearchStep("neighbours", [], 6, 0, 0.4),
+        nasd_discovery.NetworkSearchStep("outward", ["10.0.0.0/24"], 248,
+                                         0, 4.1)])
+    ran_nothing_text = _sentence_now()
+    check("ran and found nothing, saying where it looked",
+          "(the 6 devices this PC knew of, 10.0.0.0/24) found no Drobo"
+          in ran_nothing_text
+          and "runs again within 10 minutes" in ran_nothing_text,
+          ran_nothing_text)
+    check("-- and the sentence sits after discovery's reason and before "
+          "the advice", -1 < ran_nothing_text.find("x. A search")
+          < ran_nothing_text.find("Check the Drobo is switched on"),
+          ran_nothing_text)
+    sentence_driver._network_search_result = _result_seeing(steps=[
+        nasd_discovery.NetworkSearchStep("rest", ["10.0.4.0/22"], 300,
+                                         212, 6.0)])
+    check("cut short at a limit",
+          "(the rest of 10.0.4.0/22, cut short at its time or address "
+          "limit)" in _sentence_now(), _sentence_now())
+    sentence_driver._network_search_result = (
+        nasd_discovery.NetworkSearchResult(
+            drobos=[], steps=[], probed_addresses=frozenset(),
+            person_asked=False,
+            skipped_reason=nasd_discovery.SKIPPED_NO_POPULATED_NETWORK))
+    check("nowhere to look",
+          "No search of this PC's own networks ran: none of them is a "
+          "private network with other devices on it." in _sentence_now(),
+          _sentence_now())
+    sentence_driver._network_search_result = _result_seeing(
+        ("192.0.2.31", STRANGER_ESA_ID, "OtherDrobo"))
+    stranger_text = _sentence_now()
+    check("found only another Drobo, named the way the app's masked "
+          "copy hides it",
+          "not the one this agent watches, esa_id='drb000000OTHER1' "
+          "('OtherDrobo'), at 192.0.2.31." in stranger_text, stranger_text)
+
+    print("\n== the network search: a mismatch, and where its line goes ==")
+    nasd_discovery.resolve = _resolve_raising(
+        nasd_discovery.IdentityMismatchError("refusing: not ours"))
+    mismatch_driver = _searching_driver(
+        {"host": "auto", "expected_esa_id": ESA_ID})
+    calls_before = len(_network_search_calls)
+    try:
+        mismatch_driver.connect()
+    except nasd_discovery.IdentityMismatchError:
+        pass
+    mismatch_driver.wait_for_network_search(5)
+    check("connect() meeting only another Drobo starts no search",
+          len(_network_search_calls) == calls_before,
+          _network_search_calls[calls_before:])
+    try:
+        mismatch_driver.read_snapshot()
+    except nasd_discovery.IdentityMismatchError:
+        pass
+    mismatch_driver.wait_for_network_search(5)
+    check("-- a poll meeting it starts one",
+          len(_network_search_calls) == calls_before + 1,
+          _network_search_calls[calls_before:])
+
+    nasd_discovery.search_networks = (
+        lambda **kwargs: _result_seeing(
+            ("192.0.2.31", STRANGER_ESA_ID, "OtherDrobo")))
+    printed, printed_errors = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(printed), \
+            contextlib.redirect_stderr(printed_errors):
+        mismatch_driver._run_network_search(person_asked=False)
+    check("a search's one summary line goes to stderr, stdout untouched",
+          printed.getvalue() == ""
+          and printed_errors.getvalue().startswith(
+              "[drobo5n] network search (")
+          and printed_errors.getvalue().count("\n") == 1,
+          (printed.getvalue(), printed_errors.getvalue()))
+finally:
+    nasd_discovery.resolve = _original_resolve
+    nasd_discovery.search_networks = _network_search_quiet
 
 print("\n" + ("ALL PASS" if not failures
               else f"{len(failures)} FAILURES: {failures}"))
