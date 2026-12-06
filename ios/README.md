@@ -1,5 +1,5 @@
 > **The iPhone app is now built in Drobo Pic REBORN, the maintainer's
-> separate photo project, private for now (2026-12-06).** It has a photo
+> separate photo project, kept private (2026-12-06).** It has a photo
 > server of its own and does not use this agent's upload routes. This file
 > is kept as the history of the plan as it stood here; "Why it lives in
 > this repo" and "Status" below describe that plan, not today. What this

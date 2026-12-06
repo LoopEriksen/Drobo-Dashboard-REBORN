@@ -18,7 +18,7 @@ nor change anything, not the Drobo, the agent's settings, the photo
 library, a paired phone or the tokens themselves.
 
 The first companion is the photo server of **Drobo Pic REBORN, the
-maintainer's separate photo project, private for now** (2026-12-06). Its
+maintainer's separate photo project, kept private** (2026-12-06). Its
 photo server keeps photos on the Drobo as an ordinary share, and asks the
 agent for two things it cannot learn from that share: the real free space
 (Drobo volumes are thin provisioned, so the free space a share reports is

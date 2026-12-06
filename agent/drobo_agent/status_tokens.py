@@ -4,7 +4,7 @@ Read-only status tokens for companion services.
 A companion service is another program on the owner's own machine or
 network that reads the Drobo's health from the agent and never talks to
 the Drobo itself. The first is the photo server of Drobo Pic REBORN,
-the maintainer's separate photo project, private for now (2026-12-06).
+the maintainer's separate photo project, kept private (2026-12-06).
 It keeps photos on the Drobo as an ordinary share, and Drobo volumes
 are thin provisioned, so the free space that share reports is not
 real: it needs the agent's figures to warn before the pack is full and

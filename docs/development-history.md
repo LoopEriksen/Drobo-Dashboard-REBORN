@@ -1829,7 +1829,7 @@ and each section heading carries the time.
 ## The photo phases move out, and a read-only key for them (2026-12-06)
 
 **12-06.** The maintainer started a separate project, Drobo Pic REBORN,
-private for now: an iPhone app with a photo server of its own that keeps
+kept private: an iPhone app with a photo server of its own that keeps
 photos on the Drobo as an ordinary share and never speaks its protocol.
 Roadmap Phases 3 and 4 became that project. Its plan asked this one for
 two things, which the maintainer approved here: the roadmap and

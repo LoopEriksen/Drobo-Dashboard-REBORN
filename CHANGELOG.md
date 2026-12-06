@@ -15,8 +15,9 @@ released. Every push to this repository carries this file.
   `POST /api/status-tokens/revoke`, effective at once. The token is sent
   as its own header, `X-Status-Token`, never in a URL, and is never taken
   for the admin token or a phone's; it opens `GET /api/capacity`,
-  `GET /api/health` and `GET /api/alerts` and is refused (401) everywhere
-  else, every POST included, with a 401 that names the three routes. Those
+  `GET /api/health` and `GET /api/alerts` and opens nothing else: every
+  other route that asks for a token refuses it, every POST included, with
+  a 401 that names the three routes. Those
   three are answered from the agent's last reading, so a companion never
   causes a connection to the Drobo or a write of any kind. The agent keeps
   only each token's SHA-256, in `status_tokens.json` beside `config.json`
@@ -29,7 +30,7 @@ released. Every push to this repository carries this file.
   may rely on; the tests check each key against the agent's real answers
   and each alert id against the alert rules in its code. The first
   companion is Drobo Pic REBORN, the maintainer's separate photo project,
-  private for now: Drobo volumes are thin provisioned, so the free space a
+  kept private: Drobo volumes are thin provisioned, so the free space a
   share reports is not real. Never put the agent on the internet for a
   companion, through a port forward, a reverse proxy or a tunnel that
   publishes it, even when the companion itself is reachable from away. No
@@ -485,7 +486,7 @@ released. Every push to this repository carries this file.
 - **The iPhone app and the photo library moved to a separate project.**
   Roadmap Phases 3 (the iPhone upload app) and 4 (the Drobo Pix
   replacement) are now built in Drobo Pic REBORN, the maintainer's
-  separate photo project, private for now, with a photo server of its own
+  separate photo project, kept private, with a photo server of its own
   that stores photos on the Drobo as an ordinary share and never speaks
   the Drobo's protocol. This project's part is the status token above. The
   agent's own photo-upload API is unchanged, working and tested; no phone

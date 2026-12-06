@@ -359,7 +359,7 @@ Three pieces. Only one of them knows anything about Drobo internals.
 | **[Drobo Agent](agent/)** | Always-on Python service. Finds the Drobo, polls it, keeps history, raises alerts, receives photo uploads, serves everything as JSON. Standard library only — no dependencies to rot. | **Working against a real Drobo 5N** |
 | **[Windows app](windows/)** | WPF / .NET 10. Device picker, Status, Alerts, Shares, Settings, Tools. | **Working** |
 | **Web dashboard** | Served by the agent. Live-updating, works on a phone. | **Working** |
-| **[iPhone app](ios/)** | Automatic photo and video backup. | Moved to a separate project, Drobo Pic REBORN, the maintainer's photo project, private for now (2026-12-06). This repository gives it a read-only status token ([`docs/companion-services.md`](docs/companion-services.md)). |
+| **[iPhone app](ios/)** | Automatic photo and video backup. | Moved to a separate project, Drobo Pic REBORN, the maintainer's photo project, kept private (2026-12-06). This repository gives it a read-only status token ([`docs/companion-services.md`](docs/companion-services.md)). |
 
 Keeping Drobo knowledge in one place means the apps never need to understand the
 protocol, adding an app doesn't mean reimplementing anything, and the agent can

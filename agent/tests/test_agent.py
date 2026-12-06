@@ -1331,7 +1331,7 @@ print("\n== a status token for companion services ==")
 # A companion service is another program on the owner's own machine or
 # network that reads the Drobo's health from the agent; the first is
 # the photo server of Drobo Pic REBORN, the maintainer's separate photo
-# project, private for now. It gets a status token of its own, which
+# project, kept private. It gets a status token of its own, which
 # opens GET /api/capacity, /api/health and /api/alerts and nothing
 # else, so it can neither reach the Drobo nor change anything:
 # not the Drobo, not config.json, not the photo library, not pairing,
