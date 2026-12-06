@@ -3,7 +3,8 @@
 Drobo Agent - the always-on piece.
 
 Watches the Drobo, keeps history, raises alerts, receives photo backups,
-and serves all of it as JSON for the Windows and iOS apps.
+and serves all of it as JSON for the Windows app, the browser dashboard
+and any companion service.
 
     py run_agent.py          # uses config.json beside this file
     py run_agent.py --config other.json
@@ -29,6 +30,7 @@ import webbrowser
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from drobo_agent import api, config, drivers, notify, pairing  # noqa: E402
+from drobo_agent import status_tokens  # noqa: E402
 from drobo_agent.monitor import (  # noqa: E402
     CANNOT_READ_DROBO_ERRORS, Monitor, why_drobo_cannot_be_read)
 from drobo_agent.photos import PhotoStore  # noqa: E402
@@ -96,13 +98,17 @@ def main(argv: list[str] | None = None) -> int:
 
     photo_store = PhotoStore(loaded_config["photos"])
     photo_store.load()
-    # Beside the config file, never on the Drobo: see pairing.py.
+    # Beside the config file, never on the Drobo: see pairing.py and
+    # status_tokens.py.
     paired_devices = pairing.PairedDevices(
         pairing.path_beside_config(args.config))
+    issued_status_tokens = status_tokens.StatusTokens(
+        status_tokens.path_beside_config(args.config))
 
     try:
         http_server = api.build_http_server(loaded_config, monitor,
-                                            photo_store, paired_devices)
+                                            photo_store, paired_devices,
+                                            issued_status_tokens)
     except OSError as exc:
         if not _port_is_taken(exc):
             raise

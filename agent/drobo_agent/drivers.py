@@ -3,7 +3,8 @@ Drobo drivers.
 
 This is the ONLY part of the whole project that knows anything about how
 a Drobo talks. Everything above it -- the monitor, the API, the Windows
-app, the iOS app -- deals in the plain shapes from models.py.
+app, the browser dashboard, a companion service -- deals in the plain
+shapes from models.py.
 
 Two drivers exist today:
 

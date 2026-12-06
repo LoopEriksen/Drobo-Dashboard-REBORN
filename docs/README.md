@@ -18,6 +18,7 @@ README describes that folder). If you read only one, read
 | [`accessing-your-files.md`](accessing-your-files.md) | Why Windows 11 refuses the Drobo's shared folders, and the fix. The Windows app opens this page from its Tools tab, so never move or rename it |
 | [`hardware-session.md`](hardware-session.md) | The maintainer's own checklist for what only a real Drobo can settle, step by step: create and delete a throwaway share from the app, record the original Dashboard turning its Blink Lights on and off, showing its event log and creating and deleting a throwaway user, read one permission code, and blink the lights from the app at the 900 Dashboard sends. What to send back, and what never to touch |
 | [`running-the-agent.md`](running-the-agent.md) | Keeping the agent running in the background, even with nobody logged in, and reaching it from a phone. Optional: starting the app from a double-click launcher or the installed shortcut starts the agent too, for as long as its window stays open. Parts of it were written before the app and installer existed |
+| [`companion-services.md`](companion-services.md) | For another program on your own machine or network that wants the Drobo's health from the agent: a read-only status token, the three routes it opens, every key it may rely on, and how to keep the agent off the internet. The agent's tests check every key and alert id it lists |
 | [`../CLAUDE.md`](../CLAUDE.md) | Working notes for Claude sessions; not needed day to day |
 
 ## For testers

@@ -183,19 +183,11 @@ and say in your report whether its front lights blinked, then press
 change at the setting this app sends. Do not use the simulated Drobo for
 this: it has no lights to watch.
 
-## 6. The iOS app -- needs a Mac
+## 6. The iOS app -- moved to a separate project
 
-**Built:** the entire agent side -- pairing with a QR code, hash-first dedupe,
-resumable chunked upload for large videos, capture-date preservation.
-
-**Missing:** the app. Xcode is macOS-only.
-
-**What to do:** nothing a tester can run -- this one waits on a Mac, and it is
-listed here so the gap is not mistaken for an oversight. What iOS permits is
-already settled: no third-party app may run continuously in the background, so
-the realistic behaviour is that photos back up when you arrive home (geofence
-or Wi-Fi wake) and catch up overnight while charging. No iOS app can do better,
-and none of that is a limit of this project's agent.
+Moved on 2026-12-06 to Drobo Pic REBORN, the maintainer's separate photo
+project, private for now. Nothing here for a tester to run. The agent's own
+photo-upload API is still built and tested.
 
 ## 7. Windows app screens -- needs a Windows PC
 

@@ -1,5 +1,5 @@
 # Drobo Dashboard REBORN — roadmap
-_Last updated: 2026-12-02_
+_Last updated: 2026-12-06_
 
 **This is how we develop the software.** When work drifts or a decision feels
 unclear, come back here first. The phases below are the maintainer's, recorded
@@ -129,7 +129,9 @@ It is in Working on now.*
 - Rename the Drobo; create or delete users (wanted since 2026-09-21, and
   capture-blocked -- see Working on now)
 - Local thumbnail generation
-- iOS app (needs a Mac); Drobo Pix REBORN (Phase 4, design questions open)
+- iOS app and Drobo Pix REBORN (Phases 3-4): moved on 2026-12-06 to Drobo
+  Pic REBORN, a separate project; this project's part is a read-only status
+  token (see Features)
 - Remote access via Tailscale (Phase 5, unblocked, not begun)
 - Status-code meanings (needs a degraded array); fan/PSU/battery (a 5N reports
   none); DroboSync trigger (needs a second unit) -- all listed with exact
@@ -148,8 +150,8 @@ now graded in Features.*
 |---|---|---|
 | ▓▓▓▓▓▓▓▓▓░ | **1 — Windows MVP** | **The original definition of done is met; the finish line moved on 2026-07-27 and the writing half is not finished.** The definition of done's "finds the Drobo on the network" was met with the address saved; finding it with none saved has not been seen on a real network (2026-12-02). Agent, web UI and the WPF app (Status, Alerts, Shares, Settings, Tools) read a live 5N; chassis temperature and performance ship; the MSI installs; getting to your files is solved; and the health fields the greeting already sent are now surfaced in both UIs (`error_count`, `ssd_life_remaining`, `relayout_count`, `double_degraded_count`). Outstanding against the original bar: decoding `mStatus` / `DNASStatus`, which needs a degraded array to observe. The parser fails safe until then, so nothing waits on it. Outstanding against the moved bar ("match what Drobo Dashboard actually did", see the command table below): renaming the Drobo, re-running share create and sending share delete for the first time, user create/delete (capture-blocked), `eCmdStandby` (in or out of scope is undecided) and the DroboSync trigger (needs a second unit). |
 | ▓▓▓▓▓▓▓░░░ | 2 — Optional features | **Mostly built — this row said "not started" until 2026-08-28, which was never true.** Features were pulled forward as they became reachable. Done: dark mode (WPF dark palette; the web UI honours `prefers-color-scheme`), desktop notifications (`TrayIconManager` balloon tips, plus the Ntfy/Email notifiers), the installer and auto-updater, DroboApps management (`droboapps_action`, gated), and share management (access writes verified on hardware; create built and applied once; delete built but never sent). Also done: the transfer manager (`backup.py` plans, then copies with robocopy only on a separate explicit call; hardware-independent, and its copy is exercised end to end by `agent/tests/test_backup.py`). Not built: local thumbnail generation, and user create/delete (capture-blocked). |
-| ░░░░░░░░░░ | 3 — iOS upload app | Not started. The agent half is done and tested — pairing with QR, hash-first dedupe, resumable chunked upload. Since 2026-11-05 pairing gives the phone a photo-only token of its own instead of the agent's admin token. Needs a Mac. |
-| ░░░░░░░░░░ | 4 — Drobo Pix REBORN | Not started. Has an unsolved design question — see below. |
+| ░░░░░░░░░░ | 3 — iOS upload app | Not started. The agent half is done and tested — pairing with QR, hash-first dedupe, resumable chunked upload. Since 2026-11-05 pairing gives the phone a photo-only token of its own instead of the agent's admin token. Needs a Mac. **Moved 2026-12-06** to Drobo Pic REBORN, the maintainer's separate photo project, private for now, which builds the iPhone app with a photo server of its own; see the Phase 3 section. |
+| ░░░░░░░░░░ | 4 — Drobo Pix REBORN | Not started. Has an unsolved design question — see below. **Moved 2026-12-06** to Drobo Pic REBORN with Phase 3; this project's part is the read-only status token. See the Phase 4 section. |
 | — | **Getting to your files** | Diagnosed and fixed 2026-07-26. Windows 11 blocks the Drobo's guest logon (`0xC05D0003`); the answer is to connect as a named user. Done end to end: agent (`/api/shares`) and the Windows app's Shares/Settings tabs (open, connect-as, disconnect; read-only network config). See [`docs/accessing-your-files.md`](docs/accessing-your-files.md). |
 | ▓▓░░░░░░░░ | 5 — Remote access | Approach settled (Tailscale), nothing built |
 | ▓▓▓▓▓▓░░░░ | 6 — Public release | **Decided 2026-10-08: this repository itself is published**, with a fresh history that starts at one first commit; the earlier history is kept privately and never published. Every tracked file was scrubbed of personal and device detail the same day, and `.gitignore` covers vendor binaries, captures and `agent/config.json`. Release 1.0.0 was published 2026-08-10 as a code-only export into a separate repository, which is now retired along with the export procedure and its derived roadmaps; 1.1.0 is the first release from here, and every push to this repository carries `CHANGELOG.md`. Published 2026-10-08; release 1.1.0 went out on this repository's Releases page on 2026-10-15, and release 1.2.0 on 2026-11-05 (see Working on now). See the Phase 6 section below. |
@@ -208,7 +210,8 @@ the same commit.
 | The device's own event log | **Partial** | Fetching works; the per-line format does not decode. See Working on now. |
 | Create and delete a share | **Built, unverified** | See Working on now. |
 | Back up the Drobo to an external drive | **Built, unverified** | Plans the copy, asks for confirmation, then copies with robocopy, with bounded retries and progress, only on a separate explicit call. Nothing in it speaks the Drobo's protocol: it copies between two folders, and its own test suite runs a real copy end to end on the Windows runner on every push (52 checks there). What has never been recorded is a copy from a real Drobo share, the source it is built for, let alone a whole array. Graded Working here until 2026-10-29, while `docs/capabilities.md` said Built, unverified, a split left by the 88bedd2 merge; settled as Built, unverified, because Working means working against the real 5N. See Working on now. |
-| Photo upload service for a future phone app | **Dormant** | Pairing by QR code, duplicate detection by hash before any bytes move, resumable chunked upload for long videos — all three covered by tests against a running agent, including the attempts to write outside the target folder. Capture dates survive a resume as well — the test resumes without resending the date and still finds the video filed under it; only setting the stored file's own timestamp is untested. Pairing hands the phone a one-time code, which it trades for a token of its own that opens the photo-upload routes and nothing else, and the PC can list and revoke paired phones. Until 2026-11-05 pairing handed out the agent's admin token itself, which would have let a paired phone do everything the dashboard can, deleting shares included; nothing used pairing yet. Nothing connects to any of it until the iPhone app exists. |
+| Photo upload service for a future phone app | **Dormant** | Pairing by QR code, duplicate detection by hash before any bytes move, resumable chunked upload for long videos — all three covered by tests against a running agent, including the attempts to write outside the target folder. Capture dates survive a resume as well — the test resumes without resending the date and still finds the video filed under it; only setting the stored file's own timestamp is untested. Pairing hands the phone a one-time code, which it trades for a token of its own that opens the photo-upload routes and nothing else, and the PC can list and revoke paired phones. Until 2026-11-05 pairing handed out the agent's admin token itself, which would have let a paired phone do everything the dashboard can, deleting shares included; nothing used pairing yet. No phone app is planned for it since Phases 3-4 moved (2026-12-06); kept and tested. |
+| Read-only status for companion services | **Dormant** | A status token the admin issues and revokes, sent as `X-Status-Token`, that reads the Drobo's real capacity, pack health and current alerts and nothing else, never in a URL and never a write. Waits for a companion; the first is Drobo Pic REBORN (2026-12-06). See [`docs/companion-services.md`](docs/companion-services.md). |
 | Drobo-to-Drobo replication status | **Dormant** | Reports "not configured" honestly. Needs a second Drobo to do anything at all. |
 | Update check | **Dormant** | On demand only, never automatic, and off until a release address is configured. Verifies a checksum. The Windows app shows the answer on its Preferences panel; the Start Menu "Check for Updates" shortcut the installer creates is the only way to ask for one deliberately. That shortcut failed in every installed copy from 2026-09-02 until its fix on 2026-09-26, and the fix was proven in the elevated installer run of 2026-10-08, which ran the installed shortcut (see Working on now). Since 2026-11-20, while it is off, the shortcut and the app's Updates card name the Releases page, where every version is published. |
 | Windows installer | **Working** | Installs for all users into Program Files, bundles its own Python so nothing needs installing first, adds Start Menu and Uninstall entries, and upgrades in place keeping settings. The lifecycle test ran from an administrator shell against the all-users package on 2026-09-18 (53 checks) and again on 2026-09-21 with its upgrade leg (64 checks, all passing): install, launch of the installed copy against the simulated Drobo, removal, and then a 1.1.0 install upgraded in place by a 1.1.1 build, with the planted user settings surviving both the upgrade and the final uninstall. Neither run exercised the "Check for Updates" shortcut; the checks that do were added on 2026-09-26 and first ran on 2026-10-08, from an administrator shell against the .NET 10 build of 1.1.0 with the upgrade leg (70 checks, all passing, the shortcut included). Since 2026-11-05 a CI workflow runs the same test on a fresh Windows runner on every change to the installer or to what it carries (the app, the agent, the SDK); its first runs, against 1.2.0 with the upgrade leg, passed all 72 checks, among them the new one that `LICENSE` reaches the program folder, and so did the run recorded for release 1.2.0, on commit 1483daf the same day (72 checks, exit 0). That run was on GitHub's runner, not a PC: no run on a tester's own PC has been recorded for 1.2.0. |
@@ -226,8 +229,6 @@ the same commit.
 | Reach the Drobo from outside the house | **Next** | Nothing. The approach is settled — a private network on the PC or a small always-on box, no ports opened — and none of it is built. |
 | Rename the Drobo from the app | **Later** | Nothing technical — the mechanism is captured. The whole network settings block has to be resent, because a partial one blanks whatever it leaves out. |
 | Start the software automatically at login | **Later** | Nothing. It is a documented manual step today; the installer does not set it up. |
-| An iPhone app: health, alerts, and photo and video upload when you get home | **Later** | A Mac, which is the only thing missing. The service half is finished and tested. |
-| A photo library to replace Drobo Pix — view, send and receive, including Apple's photo and Live Photo formats | **Someday** | The iPhone app, and a change to the upload service: one Live Photo is two files that must stay linked, and the service has no notion of a group. |
 | Thumbnails generated on the machine running the service | **Someday** | Nothing but time. |
 | Start a Drobo-to-Drobo replication | **Someday** | A second Drobo on the same network. |
 | Rebuild the Windows app on a newer toolkit | **Someday** | Nothing. Optional polish, not a gap. |
@@ -251,6 +252,12 @@ the same commit.
   project. What that costs is set out under Phase 1.
 - **A file browser on the phone.** The built-in Files app already does it.
 - **Apple push notifications.** They need a server; ntfy and email do the job.
+- **An iPhone app or a Drobo Pix replacement in this repository.** Moved on
+  2026-12-06 to Drobo Pic REBORN, the maintainer's separate photo project,
+  private for now. This project gives it a read-only status token and keeps
+  the agent off the internet. Until then both were in Future features: the
+  iPhone app Later, waiting on a Mac, and the photo library Someday, waiting
+  on the iPhone app and an asset-group change to the upload service.
 
 ## Keeping this current
 
@@ -638,6 +645,15 @@ existing disk pack.
 
 ## Phase 3 — Mobile: connect and upload
 
+> **Moved 2026-12-06.** The iPhone app is now built in Drobo Pic REBORN,
+> the maintainer's separate photo project, private for now, which has a
+> photo server of its own and reaches the Drobo only as a share. It does
+> not use the agent's upload routes. This project's part: the agent's
+> photo-upload API stays as it is, working and tested, and a read-only
+> status token lets that project's server read the Drobo's real capacity
+> and rebuild state ([`docs/companion-services.md`](docs/companion-services.md)).
+> What follows is the plan as it stood, kept for the record.
+
 **Definition of done:** an app on the maintainer's iPhone, installed without the App
 Store, that connects to the Drobo and uploads photos and videos automatically.
 
@@ -663,6 +679,19 @@ home and catches up overnight** — no iOS app can do better.
 ---
 
 ## Phase 4 — Drobo Pix REBORN
+
+> **Moved 2026-12-06.** Drobo Pix REBORN, as the phase is named above, is
+> now built as Drobo Pic REBORN, the maintainer's separate photo project,
+> private for now, starting from the answers below (store the original,
+> upload the untouched resource, an asset group for Live Photos, backup
+> first). The "Design implication" for the agent's photo API below is
+> settled there, in its own server; the agent's API is not being changed
+> for it. Dashboard's part is a read-only status token, so that project's
+> server can pause uploads while the pack rebuilds and warn before it is
+> full: Drobo volumes are thin provisioned, so the free space a share
+> reports is not real. The agent stays off the internet; only that
+> project's own server is ever reachable from away, and never the agent
+> or the Drobo.
 
 The most ambitious phase, and the one with real unsolved questions. Answers to
 the ones asked:
@@ -739,6 +768,9 @@ sooner — it is the one ordering exception.
 Two things to verify when we get here: whether iOS App Transport Security treats
 a Tailscale address (`100.64.0.0/10`) as local, and whether the agent should
 serve TLS for the remote case.
+
+The photo project's own route from away reaches only its server and is not
+this phase (2026-12-06).
 
 ---
 

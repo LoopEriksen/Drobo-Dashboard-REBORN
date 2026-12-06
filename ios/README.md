@@ -1,3 +1,11 @@
+> **The iPhone app is now built in Drobo Pic REBORN, the maintainer's
+> separate photo project, private for now (2026-12-06).** It has a photo
+> server of its own and does not use this agent's upload routes. This file
+> is kept as the history of the plan as it stood here; "Why it lives in
+> this repo" and "Status" below describe that plan, not today. What this
+> project now gives the photo project is a read-only status token: see
+> [`../docs/companion-services.md`](../docs/companion-services.md).
+
 # iOS app — DroboPix replacement
 
 Automatic photo and video backup from an iPhone to a Drobo. Distributed by

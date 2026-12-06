@@ -96,6 +96,13 @@ agent/config.json.*
 # config.mock.json), and briefly a .tmp beside that while it is saved.
 agent/paired_devices*
 
+# The status tokens issued to companion services (since 2026-12-06): each
+# one's name and the SHA-256 of its token. Kept beside the config it
+# belongs to, one file per config (status_tokens.json beside config.json,
+# status_tokens.mock.json beside config.mock.json), and briefly a .tmp
+# beside that while it is saved.
+agent/status_tokens*
+
 # The build's personal-identifier watchlist: literally a list of the strings
 # that must never be tracked, so tracking the list would defeat it.
 windows/installer-identifiers.local.txt

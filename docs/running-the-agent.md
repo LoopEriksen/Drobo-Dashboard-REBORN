@@ -18,15 +18,16 @@ and it's why the agent talks HTTP instead of being a library.
       |  http://127.0.0.1:7420  (plain JSON)
       |
       +---- Dashboard window   -- open it, close it, doesn't matter
-      +---- iPhone             -- over the LAN, or Tailscale from anywhere
+      +---- companion service  -- reads the Drobo's health, nothing else
 ```
 
 What you get by splitting them:
 
 - **Alerts work when the window is closed.** A drive failing at 3am is exactly
   when nobody has the Dashboard open.
-- **Photo backup works when you're not logged in.** The phone can upload as
-  soon as it's on the home Wi-Fi, whether or not anyone has touched the PC.
+- **It answers when nobody is logged in.** A companion service can read the
+  Drobo's health as soon as the PC is on, whether or not anyone has touched
+  it.
 - **Crashing the UI doesn't stop monitoring**, and restarting the UI is instant.
 - **The Dashboard becomes easy to build** — it just draws JSON.
 - **You can move the agent to a Raspberry Pi later** and change nothing else.
@@ -196,14 +197,23 @@ the launcher starts the agent alongside the app, unless one already answers
 on its port. **Only one component
 ever speaks the Drobo protocol.**
 
+Another program can read the Drobo's health too, with a status token of its
+own that opens three read-only routes: see
+[`companion-services.md`](companion-services.md).
+
 ---
 
 ## Reaching it from the iPhone
 
-1. Change `agent.bind` to `0.0.0.0` in `config.json` and restart the agent.
-2. Allow the port through Windows Firewall on the **private** profile only:
+No phone app uses this today; the iPhone app moved to a separate project on
+2026-12-06 (see the roadmap). The agent's own pairing and photo-upload routes
+are still there, working and tested, and these steps still reach them.
 
-```bash
+1. Change `agent.bind` to `0.0.0.0` in `config.json` and restart the agent.
+2. Allow the port through Windows Firewall on the **private** profile only,
+   in PowerShell run as administrator:
+
+```powershell
 netsh advfirewall firewall add rule name="Drobo Agent" dir=in action=allow protocol=TCP localport=7420 profile=private
 ```
 

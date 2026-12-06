@@ -1,5 +1,6 @@
 """
-Drobo Agent - the always-on service behind the Windows and iOS apps.
+Drobo Agent - the always-on service behind the Windows app, the browser
+dashboard and any companion service.
 
 Layout (run_agent.py, one folder up, starts it):
     api.py       the HTTP/JSON server; its opening comment lists

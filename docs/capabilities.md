@@ -2,7 +2,7 @@
 
 What this software is meant to do, and how far each part has got. Kept
 against the code at HEAD, not against intentions: an item moves only when the
-git history says it has. Last checked 2026-09-26.
+git history says it has. Last checked 2026-12-06.
 
 Companions: [`development-history.md`](development-history.md) is how it got
 here; [`../ROADMAP.md`](../ROADMAP.md) is the plan and its phases;
@@ -89,13 +89,15 @@ convention.
   when it comes, is a VPN on a separate box. The agent's access token is
   generated with `secrets` and compared in constant time; the SMB password
   crosses to Windows through a direct API call and never a command line.
+  A companion service gets a status token of its own, read-only, and the
+  agent is never exposed for its sake.
 
 ## The pieces
 
 | Piece | Where | What it is |
 |---|---|---|
 | Protocol SDK | `sdk/drobo_nasd/` | The Drobo protocol, reverse-engineered: the status document the device pushes on TCP 5000, and the command channel on TCP 5001 with its framing and login. Standard library only. |
-| Agent | `agent/` | An always-on Python service that speaks the protocol in exactly one place and exposes a local HTTP/JSON API (port 7420), a browser dashboard, alerts and notifications, backup, a photo-upload API, and an on-demand update check. |
+| Agent | `agent/` | An always-on Python service that speaks the protocol in exactly one place and exposes a local HTTP/JSON API (port 7420), a browser dashboard, alerts and notifications, backup, a photo-upload API and three read-only routes for a companion service, and an on-demand update check. |
 | Windows app | `windows/DroboDashboardReborn/` | A native WPF app (.NET 10) over the agent's API. Five tabs: **Shares**, **Status**, **Alerts**, **Settings** (The Drobo, which also shows this app's version and the Drobo's firmware; Preferences), **Tools**, where the Advanced Configuration card sits behind the admin login. |
 | Installer | `windows/installer/` | A per-machine MSI installing to Program Files, bundling its own Python runtime, with Start Menu, optional desktop shortcut, an Uninstall entry, and a testing guide. |
 | Tools | `tools/` | Packet-capture, firmware-analysis and command-sweep tooling used to map the protocol. Read-only toward the device. |
@@ -174,7 +176,8 @@ convention.
 | Capability | Status | Notes |
 |---|---|---|
 | Back up the Drobo to an external drive: plan first, confirm, then copy with bounded retries and progress | **Built, unverified** | Nothing in it speaks the Drobo's protocol: it plans, then runs robocopy between two paths, and only on a separate explicit call. `agent/tests/test_backup.py` copies real files between ordinary folders, and that part runs only on Windows -- on every push, since the suites run on a Windows runner (52 checks there; 42 elsewhere, where the copy is skipped). No record shows a copy ever made from a real Drobo share, and no full array has been copied. The roadmap graded it Working until 2026-10-29, a split left by the 88bedd2 merge; settled as Built, unverified because *Complete* means working against a real Drobo 5N, and the source this is built for, an SMB share on the Drobo, has never been read by it. One copy from a real share to an external drive moves it |
-| Photo-upload API: pairing by QR code, hash-first dedupe, resumable chunked upload for large video, capture-date preservation | **Built, dormant** | Complete and tested on the agent side; waits for a phone client. Pairing gives the phone a token of its own, not the agent's admin token: the QR code carries a one-time code (ten minutes, one claim, withdrawn after five wrong ones), the phone trades it at `POST /api/pair/claim` for a token that opens the seven photo-upload routes and is refused on every other, and the agent keeps only that token's SHA-256, beside `config.json`. The paired phones are listed and revoked by the admin (`/api/photos/devices`). Until 2026-11-05 `/api/pair` answered with the admin token itself, and its QR code was a sign-in link to the whole dashboard; nothing used pairing yet |
+| Photo-upload API: pairing by QR code, hash-first dedupe, resumable chunked upload for large video, capture-date preservation | **Built, dormant** | Complete and tested on the agent side; waits for a phone client. Pairing gives the phone a token of its own, not the agent's admin token: the QR code carries a one-time code (ten minutes, one claim, withdrawn after five wrong ones), the phone trades it at `POST /api/pair/claim` for a token that opens the seven photo-upload routes and is refused on every other, and the agent keeps only that token's SHA-256, beside `config.json`. The paired phones are listed and revoked by the admin (`/api/photos/devices`). Until 2026-11-05 `/api/pair` answered with the admin token itself, and its QR code was a sign-in link to the whole dashboard; nothing used pairing yet. Since 2026-12-06 no phone client is planned for it: the iPhone app moved to Drobo Pic REBORN, which receives uploads in its own server and does not use these routes. Kept, working and tested |
+| A read-only status token for companion services: real capacity, pack health and current alerts, for another program on the owner's own machine or network | **Built, dormant** | Since 2026-12-06. Issued, listed and revoked by the admin token only (`/api/status-tokens`); sent as its own header, `X-Status-Token`, never in a URL; opens `GET /api/capacity`, `/api/health` and `/api/alerts` and nothing else; the agent keeps only its SHA-256 beside `config.json`, and its last use in memory only, so a companion's requests write nothing and never reach the Drobo. Tested against a running agent on the simulated Drobo (27 checks in `test_agent.py`) and in a live offline run, including every other route refusing it and the companion doc's keys being present in the real answers. The `unreachable` alert's message, which a status token reads, can name the Drobo's serial and addresses; the doc says so. Waits for a companion to use it: the first is Drobo Pic REBORN, the maintainer's separate photo project, private for now. See [`companion-services.md`](companion-services.md) |
 | Local thumbnail generation | **Planned** | |
 
 ### Keeping it running
@@ -200,8 +203,8 @@ convention.
 
 | Capability | Status | Notes |
 |---|---|---|
-| iOS app: health, alerts, and automatic photo/video upload when you get home | **Blocked** | Needs a Mac to build. The agent side is done. Not file browsing, which the Files app already does over SMB |
-| Drobo Pix replacement (view, send, receive; HEIC and Live Photos) | **Planned** | Phase 4; design questions open |
+| iOS app: health, alerts, and automatic photo/video upload when you get home | **Out of scope — moved 2026-12-06** | Built in Drobo Pic REBORN, the maintainer's separate photo project, private for now. Until then this row was Blocked on a Mac. This project's part is the status token (Backup and photos) and the agent's own upload API, which stays |
+| Drobo Pix replacement (view, send, receive; HEIC and Live Photos) | **Out of scope — moved 2026-12-06** | Phase 4 is built in Drobo Pic REBORN; HEIC, metadata, Live Photos and asset groups are settled there. Until then Planned |
 | Remote access via Tailscale on a separate always-on box | **Planned** | Phase 5; unblocked; two things to verify when begun |
 | WinUI 3 rewrite of the app | **Planned** | Optional polish, not a gap |
 | DroboSync trigger (start a replication) | **Blocked** | Needs two Drobos on one network |

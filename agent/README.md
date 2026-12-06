@@ -1,11 +1,13 @@
 # Drobo Agent
 
-The always-on piece. It watches the Drobo, keeps history, raises alerts,
-receives photo backups from the phone, and serves all of it as plain JSON.
+The always-on piece. It watches the Drobo, keeps history, raises alerts, and
+serves all of it as plain JSON. It also has a photo-upload API of its own,
+which no phone app uses today (see [Photo backup](#photo-backup)).
 
-The Windows app and the iOS app are both just clients of this. Neither of them
-knows the Drobo protocol exists. The protocol itself lives in the separate
-library in [`../sdk/`](../sdk/); inside the agent,
+The Windows app, the browser dashboard and any companion service (see
+[`../docs/companion-services.md`](../docs/companion-services.md)) are clients
+of this, and none of them knows the Drobo protocol exists. The protocol itself
+lives in the separate library in [`../sdk/`](../sdk/); inside the agent,
 [`drobo_agent/drivers.py`](drobo_agent/drivers.py) uses it for the regular
 readings and `drobo_agent/api.py` for on-demand requests such as settings
 changes, shares and DroboApps.
@@ -28,7 +30,8 @@ this way is [`../docs/development-history.md`](../docs/development-history.md).
 | `config.example.json` | A sample settings file to read or copy; the agent never reads it by itself. Note that it sets `"driver": "mock"` (the simulator), while the `config.json` the agent creates on its first run uses your real Drobo (`"driver": "drobo5n"`) |
 | `config.mock.json` | Appears after the first run of `START WITH SIMULATED DROBO (testing).bat`: the simulated Drobo's settings and its own access token. Git ignores it |
 | `paired_devices.json` | Appears beside `config.json` once a phone is paired: each phone's name and the SHA-256 of its photo-upload token, never the token itself. The simulator's phones are in `paired_devices.mock.json`, beside `config.mock.json`. Git ignores both |
-| `drobo_agent/` | The agent's code, one file per job: `api.py` (the web API; its opening comment lists every route), `webui.py` (the web dashboard page), `monitor.py` (polls the Drobo, keeps history, decides alerts), `drivers.py` (the real Drobo driver and the simulator), `notify.py` (sends alerts: console, ntfy, email), `photos.py` (receives phone photo backups), `backup.py` (copies the Drobo to an external drive), `updates.py` (the update check, off by default), `config.py` (reads `config.json` and makes the token), `selection.py` (who `POST /api/drobo/select` may point the agent at), `pairing.py` (the one-time pairing codes and each paired phone's photo-only token), `qr.py` (the pairing QR code), `tester_notes.py` (the sentences that tell a tester which writes are not yet proven on a real Drobo, shared by the page and the API's replies), `models.py` (the data shapes the agent adds), `__init__.py` (makes the agent use the `sdk/` beside it). It speaks the Drobo's protocol only through the library in [`../sdk/`](../sdk/), `drobo_nasd`; photo and drive backups use the Drobo's shares like any other network folder |
+| `status_tokens.json` | Appears beside `config.json` once a status token is issued for a companion service: each token's name and SHA-256, never the token. The simulator's are in `status_tokens.mock.json`. Git ignores both |
+| `drobo_agent/` | The agent's code, one file per job: `api.py` (the web API; its opening comment lists every route), `webui.py` (the web dashboard page), `monitor.py` (polls the Drobo, keeps history, decides alerts), `drivers.py` (the real Drobo driver and the simulator), `notify.py` (sends alerts: console, ntfy, email), `photos.py` (receives phone photo backups), `backup.py` (copies the Drobo to an external drive), `updates.py` (the update check, off by default), `config.py` (reads `config.json` and makes the token), `selection.py` (who `POST /api/drobo/select` may point the agent at), `pairing.py` (the one-time pairing codes and each paired phone's photo-only token), `status_tokens.py` (the read-only status tokens companion services read the Drobo's health with), `qr.py` (the pairing QR code), `tester_notes.py` (the sentences that tell a tester which writes are not yet proven on a real Drobo, shared by the page and the API's replies), `models.py` (the data shapes the agent adds), `__init__.py` (makes the agent use the `sdk/` beside it). It speaks the Drobo's protocol only through the library in [`../sdk/`](../sdk/), `drobo_nasd`; photo and drive backups use the Drobo's shares like any other network folder |
 | `tests/` | Ten test suites that need no hardware. Only in the source repository, not in an installed copy |
 
 ---
@@ -113,7 +116,7 @@ a switch is refused with nothing sent. Last, it starts a second agent on a
 port a simulated agent already holds, and on one a bare socket holds, and
 checks the sentence each closes with; no Drobo is contacted, and the
 search of this PC's networks is replaced by a stand-in, so no network is
-either. 431 checks as of 2026-12-02 (the number grows with
+either. 458 checks as of 2026-12-06 (the number grows with
 the API; to count it yourself in PowerShell:
 `(py tests\test_agent.py | Select-String -SimpleMatch "  PASS ").Count`, or in
 Git Bash: `py tests/test_agent.py | grep -c "  PASS "`), no hardware needed.
@@ -183,9 +186,13 @@ Everything except `/api/ping` and `/api/pair/claim` needs the `X-Agent-Token`
 header. `/api/events` also accepts `?token=` because browsers can't set headers
 on an EventSource. A paired phone never gets that token: it sends its own, as
 the `X-Device-Token` header, which opens the seven photo-upload routes marked
-*phone* below and is refused (401) everywhere else.
+*phone* below and is refused (401) everywhere else. A companion service sends
+a status token of its own, as the `X-Status-Token` header, which opens the
+three routes marked *status* below, read-only, and is refused (401) everywhere
+else and in the URL; see
+[`../docs/companion-services.md`](../docs/companion-services.md).
 
-The routes most people touch. The complete list — forty-odd today, including
+The routes most people touch. The complete list — over fifty today, including
 the config writes, share create/delete, DroboApps, the event log and
 DroboSync — is the module docstring at the top of `drobo_agent/api.py`, which
 is kept current; `../docs/capabilities.md` maps each to its status.
@@ -197,8 +204,9 @@ is kept current; `../docs/capabilities.md` maps each to its status.
 | GET | `/api/status` | Everything: device, capacity, drives, overall state |
 | GET | `/api/device` | Identity and firmware |
 | GET | `/api/drives` | Per-bay detail |
-| GET | `/api/capacity` | Capacity numbers, including `used_fraction` |
-| GET | `/api/alerts?all=1` | Active alerts, or the full history |
+| GET | `/api/capacity` | *Status.* Capacity numbers, including `used_fraction` |
+| GET | `/api/health` | *Status.* Pack health: relayout and double-degraded counts, the Drobo's own capacity levels, raw status codes |
+| GET | `/api/alerts?all=1` | *Status.* Active alerts, or the full history |
 | GET | `/api/history?limit=N` | Trimmed series for graphing |
 | POST | `/api/drobo/select` | `{"host": H, "esa_id": S}` (`esa_id` optional): watch the Drobo at H from now on, with no restart, and keep it in `config.json` (`manual_discovery_ips` or `host`, and `expected_esa_id`). It reads H's status greeting first — no login, nothing that changes the Drobo — and refuses, changing nothing, when nothing answers (502), when the serial is not S, or when S is left out and the Drobo is not the one this agent is paired with (409); a body that is not an address is a 400. Choosing the Drobo already being read, and answering, changes nothing and leaves `config.json` as it is (`"already_watching": true`), so the app's reconnect at every launch never rewrites it. Switching to a different Drobo forgets the previous one's alerts and graph without sending them as resolved. What the app's and the browser's address boxes call. Every route that changes a Drobo (listed in `api.py`) takes an optional `esa_id` too, the serial of the Drobo the change was made against, and refuses the change (409, `"reason": "another_drobo"`, nothing sent) when the agent now watches another; `/api/shares` says which Drobo its list is from in its own `esa_id` |
 | GET | `/api/netcheck?host=` | Whether this PC is even on the Drobo's network — the usual reason one "vanishes". `/api/status` already carries this as `network_hint`; this is for a device picker with an address and no snapshot. |
@@ -215,14 +223,20 @@ is kept current; `../docs/capabilities.md` maps each to its status.
 | POST | `/api/pair/claim` | No auth — the code is the credential. `{"code", "device_name"}` → `{"device_id", "device_token"}`, the phone's own token, shown this once. The code works once, for ten minutes, and five wrong claims withdraw it |
 | GET | `/api/photos/devices` | The paired phones: id, name, when paired and last used. Never a token |
 | POST | `/api/photos/devices/revoke` | `{"device_id"}`: unpair one phone; its token stops working at once |
+| POST | `/api/status-tokens` | `{"token_name"}` → `{"token_id", "token_name", "created_at", "status_token"}`: a read-only token for a companion service, shown this once. At most eight |
+| GET | `/api/status-tokens` | The status tokens issued: id, name, when issued and last used since the agent started. Never a token |
+| POST | `/api/status-tokens/revoke` | `{"token_id"}`: the token stops working at once |
 | POST | `/api/mock/<action>/<bay>` | Fault injection, mock driver only |
 
 ---
 
 ## Photo backup
 
-The DroboPix replacement, receiving half. It talks to the Drobo purely as a
-file share, so **it works today with no protocol reverse engineering at all.**
+The agent's own photo-upload API; no phone app uses it today. Photo backup
+from the iPhone moved to a separate project on 2026-12-06 (see the roadmap),
+whose photo server does its own uploads and does not use these routes, which
+stay here, working and tested. The API talks to the Drobo purely as a file
+share, so **it needs no protocol reverse engineering at all.**
 
 Set `photos.target_dir` to a share on the Drobo — a mapped drive (`Z:\Photos`)
 or a UNC path (`\\drobo\Photos`).
@@ -277,15 +291,16 @@ Install the ntfy app, subscribe to that topic, done. **Pick a long random topic
 name and treat it like a password** — on the public ntfy.sh server, anyone who
 knows the topic can read it.
 
-This is the stopgap until the iOS app has proper push notifications, and it's
-worth having regardless: it works whether or not the app is installed.
+This is how alerts reach a phone, and it needs no app of this project's: only
+the ntfy app.
 
 ---
 
 ## Security
 
 - **Binds to `127.0.0.1` by default** — this PC only. Change `agent.bind` to
-  `0.0.0.0` when you want the phone to reach it, and only ever on your own LAN.
+  `0.0.0.0` when another machine (a phone, a companion service) must reach it,
+  and only ever on your own LAN.
 - **Never port-forward this.** For access away from home, put Tailscale on the
   machine running the agent.
 - The token is a shared secret in plain HTTP. That's fine on a home LAN;
@@ -294,5 +309,11 @@ worth having regardless: it works whether or not the app is installed.
   that it trades for a token of its own, good for the photo-upload routes
   only; the agent keeps just that token's SHA-256, and revoking the phone
   ends it. Until 2026-11-05 `/api/pair` handed out the admin token itself.
+- **A companion service never holds the admin token either.** A status token
+  opens three read-only routes and changes nothing; the agent keeps only its
+  SHA-256, and revoking it ends it at once. Never put the agent on the
+  internet for a companion's sake, through a port forward, a reverse proxy or
+  a tunnel that publishes it, even when the companion itself is reachable
+  from away.
 - `config.json` contains the access token and, if you set up email alerts,
   your email server's password. It's in `.gitignore` — keep it that way.

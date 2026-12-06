@@ -1826,6 +1826,53 @@ workflow was made to leave a log: the test step got its own 20-minute
 limit, a step after it prints the file when the test did not finish,
 and each section heading carries the time.
 
+## The photo phases move out, and a read-only key for them (2026-12-06)
+
+**12-06.** The maintainer started a separate project, Drobo Pic REBORN,
+private for now: an iPhone app with a photo server of its own that keeps
+photos on the Drobo as an ordinary share and never speaks its protocol.
+Roadmap Phases 3 and 4 became that project. Its plan asked this one for
+two things, which the maintainer approved here: the roadmap and
+`ios/README.md` pointed at it, and a read-only token, because Drobo
+volumes are thin provisioned and the free space a share reports is not
+real, so the photo server needs the agent's figures to pause uploads
+during a rebuild and warn before the pack is full.
+
+The token is a third kind, beside the admin's and a paired phone's, with
+its own header, `X-Status-Token`, never accepted in a URL. It opens
+`GET /api/capacity`, `/api/health` and `/api/alerts`, which the agent answers
+from its last reading, so a companion can neither reach the Drobo nor
+write anything; `/api/status` was left out because it adds the serial,
+addresses and drive serials and nothing the three do not already say. Only
+the admin token issues, lists and revokes, the agent keeps each token's
+SHA-256 beside `config.json`, and when one was last used is kept in
+memory, so even a companion's own use writes nothing. A new document,
+`companion-services.md`, lists every key a companion may rely on, and the
+tests read it and check each key against the agent's real answers, so the
+two cannot drift. The agent's own phone-upload API stays as it was,
+tested, with no phone app planned for it.
+
+While the status token is refused on every other route, the tests replace
+every SDK function a route could reach a device or the network through
+with a recorder; seven deliberate breakages of the gate were each caught.
+The review then found two more that got through, the status gate reading a
+phone's header too and a refusal repeating the token it refused, and a
+check was added for each. The same review found the companion page wrong
+twice: it implied the alerts carried no identity, though the `unreachable`
+message can name the Drobo's serial and addresses, and it advised binding
+the agent to this PC's LAN address, which would have hidden it from the
+launchers and the app, which look only at 127.0.0.1. A second review found
+the page's own "Sending it" line putting the token on curl's command line,
+where the list of running programs shows it, and the firewall rule fenced
+as a Linux shell command; both were fixed, the page now names the four
+pack status codes and counts bays from 1, and a check ties those codes to
+the monitor's, which the alert-id check could not see.
+
+Two questions are left to the maintainer: whether a status token should
+read a fixed sentence per alert instead of the `unreachable` message's own
+text, and whether the first use of each token after a start should leave a
+console line. Neither was built.
+
 ## The principles that emerged
 
 None of these were written down first. Each was learned.
@@ -1880,7 +1927,7 @@ roadmap's list that wait on the maintainer (the faults the readability pass
 recorded on 2026-10-29 were fixed on 2026-11-02 and the LED and DroboSync
 hang-up found that day on 2026-11-05, and the list's two `esatm` readings on
 2026-11-20, leaving those two alone); and then the phases that need what
-this project does not have: a Mac for iOS, a second unit for DroboSync, a
+this project does not have: a second unit for DroboSync, a
 redundant pack to degrade for the status codes. The licence is no longer
 open: it was settled as GPL-3.0-or-later on 2026-10-19.
 

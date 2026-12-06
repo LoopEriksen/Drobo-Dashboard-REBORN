@@ -7,6 +7,33 @@ released. Every push to this repository carries this file.
 ## Unreleased
 
 ### Added
+- **A read-only status token for companion services.** Another program on
+  your own machine or network can now read the Drobo's real capacity, its
+  pack health and the alerts standing now, without the admin token. The
+  admin issues one at `POST /api/status-tokens` (shown once), lists them
+  at `GET /api/status-tokens` and revokes one at
+  `POST /api/status-tokens/revoke`, effective at once. The token is sent
+  as its own header, `X-Status-Token`, never in a URL, and is never taken
+  for the admin token or a phone's; it opens `GET /api/capacity`,
+  `GET /api/health` and `GET /api/alerts` and is refused (401) everywhere
+  else, every POST included, with a 401 that names the three routes. Those
+  three are answered from the agent's last reading, so a companion never
+  causes a connection to the Drobo or a write of any kind. The agent keeps
+  only each token's SHA-256, in `status_tokens.json` beside `config.json`
+  (at most eight), and when it was last used only in memory; a status
+  token's routine reads stay out of the agent's console, its refusals do
+  not. Alert messages are written for the owner: the `unreachable` one can
+  name the Drobo's serial, addresses and MAC addresses, so a companion
+  shows its own conclusion, never the messages.
+  `docs/companion-services.md` lists every key and alert id a companion
+  may rely on; the tests check each key against the agent's real answers
+  and each alert id against the alert rules in its code. The first
+  companion is Drobo Pic REBORN, the maintainer's separate photo project,
+  private for now: Drobo volumes are thin provisioned, so the free space a
+  share reports is not real. Never put the agent on the internet for a
+  companion, through a port forward, a reverse proxy or a tunnel that
+  publishes it, even when the companion itself is reachable from away. No
+  app screen issues tokens yet. (2026-12-06)
 - **The agent searches this PC's own networks when nothing else finds the
   Drobo.** On the maintainer's own PC, with a fresh clone and no address
   saved, the agent found no Drobo by mDNS, and the records showed that
@@ -455,6 +482,17 @@ released. Every push to this repository carries this file.
   to 351. (2026-11-06)
 
 ### Changed
+- **The iPhone app and the photo library moved to a separate project.**
+  Roadmap Phases 3 (the iPhone upload app) and 4 (the Drobo Pix
+  replacement) are now built in Drobo Pic REBORN, the maintainer's
+  separate photo project, private for now, with a photo server of its own
+  that stores photos on the Drobo as an ordinary share and never speaks
+  the Drobo's protocol. This project's part is the status token above. The
+  agent's own photo-upload API is unchanged, working and tested; no phone
+  app is planned for it. `ios/README.md` is kept as the history of the
+  plan. (2026-12-06)
+- `docs/running-the-agent.md` shows the firewall rule for the phone steps
+  as a PowerShell command, run as administrator. (2026-12-06)
 - **mDNS asks on the OS's own choice and on every private or
   self-assigned adapter (up to 8), three times within its 3-second
   window.**

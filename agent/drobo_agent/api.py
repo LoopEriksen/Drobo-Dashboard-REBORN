@@ -2,15 +2,19 @@
 The agent's HTTP API.
 
 Plain JSON over loopback (or the LAN, if you turn that on). The Windows
-app and the iOS app both talk to this and neither knows the Drobo
-protocol exists.
+app and the browser dashboard talk to this, and a companion service may
+read three status routes with a status token of its own; none of them
+knows the Drobo protocol exists.
 
 Every endpoint except /api/ping and /api/pair/claim requires the access
 token from config.json, sent as the  X-Agent-Token  header. /api/events
 also accepts ?token= because browser EventSource can't set headers. A
 paired phone sends a token of its own instead, as  X-Device-Token,
 which opens the seven photo-upload routes marked (phone) below and
-nothing else; see pairing.py.
+nothing else; see pairing.py. A companion service sends a status token
+of its own, as  X-Status-Token, which opens the three routes marked
+(status) below and nothing else, and is never accepted in the URL; see
+status_tokens.py and docs/companion-services.md.
 
     GET  /                      the web dashboard (no auth - it holds no
                                  data)
@@ -20,12 +24,12 @@ nothing else; see pairing.py.
     GET  /api/device            identity and firmware only
     GET  /api/drives            per-bay detail
     GET  /api/volumes           the volumes the pack is split into
-    GET  /api/capacity          capacity numbers only
+    GET  /api/capacity          (status) capacity numbers only
     GET  /api/battery           cache-battery health
-    GET  /api/health            pack/device-level health values (health
-                                 telemetry) -- error counts,
-                                 relayout/double-degraded, raw status
-                                 codes
+    GET  /api/health            (status) pack/device-level health
+                                 values (health telemetry) -- error
+                                 counts, relayout/double-degraded, raw
+                                 status codes
     GET  /api/droboconfig[?section=]  the Drobo's own settings, read on
                                  demand rather than on every poll:
                                  network (the default), shares, admin or
@@ -88,7 +92,8 @@ nothing else; see pairing.py.
                                  the SSE stream)
     GET  /api/performance       throughput stats (read/write bytes per
                                  second)
-    GET  /api/alerts[?all=1]    active alerts (or the full history)
+    GET  /api/alerts[?all=1]    (status) active alerts (or the full
+                                 history)
     GET  /api/history[?limit=N]  trimmed series for graphing
     GET  /api/events            server-sent events: live snapshots and
                                  alerts
@@ -110,6 +115,16 @@ nothing else; see pairing.py.
                                  was paired and last used; never a token
     POST /api/photos/devices/revoke  {"device_id"} unpair one phone; its
                                  token stops working at once
+    POST /api/status-tokens     {"token_name"} -> {"token_id",
+                                 "token_name", "created_at",
+                                 "status_token"}: a read-only token
+                                 for a companion service, shown this
+                                 once. At most eight
+    GET  /api/status-tokens     the status tokens issued: id, name,
+                                 when issued and last used since the
+                                 agent started; never a token
+    POST /api/status-tokens/revoke  {"token_id"} the token stops
+                                 working at once
     POST /api/photos/have       (phone) {"hashes":[...]} ->
                                  {"missing":[...]}
     POST /api/photos/rescan     rebuild the dedupe index from the files
@@ -192,7 +207,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.etree import ElementTree
 
 from . import (backup, drivers, notify, pairing, qr, selection,
-               tester_notes, updates, webui)
+               status_tokens, tester_notes, updates, webui)
 from drobo_nasd import shares as nasd_shares
 from drobo_nasd import (config_cmd, discovery, droboapps, drobosync, esatm,
                         identify as nasd_identify, netcheck, sharewrite)
@@ -246,6 +261,26 @@ _DEVICE_TOKEN_ROUTES = frozenset({
     ("POST", "/api/photos/begin"),
     ("POST", "/api/photos/chunk"),
     ("POST", "/api/photos/finish"),
+})
+
+#: The only (method, path) pairs a companion service's X-Status-Token
+#: opens: the Drobo's real capacity, its pack health (rebuilding,
+#: double-degraded), and the alerts standing now. All three are read
+#: from the monitor's last poll, in memory, so a companion's requests
+#: never open a connection to the Drobo and never write anything. On
+#: every other route that token is answered 401. The admin
+#: X-Agent-Token opens these as well. docs/companion-services.md says
+#: what is left out and why: each other route either adds identity in
+#: every answer (the Drobo's serial and address, every drive's serial)
+#: or nothing a companion needs, or reaches a device, the network, the
+#: photo library, pairing or the agent's settings. The alerts are not
+#: free of identity either: the "unreachable" message ends with the
+#: driver's own error, which can name serials, a Drobo's name,
+#: addresses and MAC addresses, and that page says so.
+_STATUS_TOKEN_ROUTES = frozenset({
+    ("GET", "/api/capacity"),
+    ("GET", "/api/health"),
+    ("GET", "/api/alerts"),
 })
 
 #: Where _pair_url "connects" a UDP socket to learn which local address
@@ -507,13 +542,14 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
     HTTP/1.1 keep-alive one handler answers each request on that
     connection in turn. So whatever has to outlive a connection lives
     on the class, not on the instance: the monitor, photo store, paired
-    phones and token that build_http_server() injects, and the caches
-    and locks that keep repeated requests from turning into repeated
-    connections to a device that tires easily. Per-request state may
-    live on the instance only if do_GET/do_POST reset it before anything
-    reads it, as _split_request_url does for `query_params`; anything
-    set on only some routes would otherwise leak into the next request
-    on the same connection.
+    phones, status tokens and token that build_http_server() injects,
+    and the caches and locks that keep repeated requests from turning
+    into repeated connections to a device that tires easily.
+    Per-request state may live on the instance only if do_GET/do_POST
+    reset it before anything reads it, as _split_request_url does for
+    `query_params` and `answered_for_status_token`; anything set on
+    only some routes would otherwise leak into the next request on the
+    same connection.
     """
 
     server_version = f"DroboAgent/{VERSION}"
@@ -576,7 +612,14 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
     monitor = None
     photo_store = None
     paired_devices = None
+    issued_status_tokens = None
     token = ""
+
+    # Per request: whether this request was let in by a companion's
+    # status token, so log_request can leave its routine 200 out of the
+    # console. Reset by _split_request_url; False here for an answer
+    # logged before any request line was read.
+    answered_for_status_token = False
 
     # -- plumbing ------------------------------------------------------
 
@@ -589,13 +632,16 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
 
     def log_request(self, code="-", size="-") -> None:
         """
-        The access-log line for one answer, except the event stream's
-        routine 200, which would otherwise print once per open
-        dashboard tab.
+        The access-log line for one answer, except two routine 200s:
+        the event stream's, which would otherwise print once per open
+        dashboard tab, and a companion service's status reads.
 
         Until 2026-11-02 log_message left /api/events out entirely, so
         a refused stream (401) or an error on it never reached the
-        console a tester is asked to copy into an issue.
+        console a tester is asked to copy into an issue. A companion
+        polls three routes, typically once a minute each, which would
+        add over 4,000 lines a day to that console; its 401s still
+        print, and GET /api/status-tokens shows when it was last seen.
         """
         if isinstance(code, http.HTTPStatus):
             code = code.value
@@ -608,6 +654,8 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         # nobody used. Seen against the simulator, 2026-09-14.
         if (str(code) == "200" and (getattr(self, "path", "") or "")
                 .startswith("/api/events")):
+            return
+        if str(code) == "200" and self.answered_for_status_token:
             return
         super().log_request(code, size)
 
@@ -697,37 +745,73 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         device_token = self.headers.get("X-Device-Token", "")
         return self.paired_devices.device_for_token(device_token) is not None
 
+    def _authorised_status(self, method: str, path: str) -> bool:
+        """
+        Whether the request carries a companion service's
+        X-Status-Token on a route that token may open
+        (_STATUS_TOKEN_ROUTES).
+
+        Header only, never the URL, and its own header, so it can never
+        be taken for the admin token or a phone's, nor they for it. A
+        match is remembered for this request only, so log_request can
+        leave the routine 200 out of the console: a companion polls.
+        """
+        if (method, path) not in _STATUS_TOKEN_ROUTES:
+            return False
+        presented_token = self.headers.get("X-Status-Token", "")
+        if self.issued_status_tokens.token_id_for(presented_token) is None:
+            return False
+        self.answered_for_status_token = True
+        return True
+
     def _request_authorised(self, method: str, path: str) -> bool:
         """
         Whether this request may reach `path`: the admin token on any
-        route (in the URL only on GET /api/events, see _authorised), or
-        a paired phone's token on the photo-upload routes.
+        route (in the URL only on GET /api/events, see _authorised), a
+        paired phone's token on the photo-upload routes, or a companion
+        service's status token on the three status routes.
         """
         allow_query = method == "GET" and path == "/api/events"
         if self._authorised(self.query_params, allow_query=allow_query):
             return True
-        return self._authorised_device(method, path)
+        if self._authorised_device(method, path):
+            return True
+        return self._authorised_status(method, path)
 
     def _send_unauthorised(self, query_params: dict, method: str,
                            path: str) -> None:
+        """The 401, with the reason _refusal_message gives."""
+        return self._send_json(
+            {"error": self._refusal_message(query_params, method, path)},
+            401)
+
+    def _refusal_message(self, query_params: dict, method: str,
+                         path: str) -> str:
         """
-        The 401, saying what changed when the token came in the URL,
-        and what a phone's token opens when that is what was sent.
+        Why a request was refused, for the token it carried: what a
+        phone's token or a companion's status token opens when that is
+        what was sent, and what changed when the admin token came in
+        the URL.
 
         ?token= used to be accepted everywhere. Somebody's bookmark,
         curl one-liner or phone client was very likely built from the
         pairing URL, and a bare "invalid token" would send them hunting
-        for a typo in a token that is perfectly good.
+        for a typo in a token that is perfectly good. A phone or a
+        companion sent to the wrong route deserves the same: the
+        sentence that says which routes its token opens.
         """
-        if (self.headers.get("X-Device-Token")
-                and not self.headers.get("X-Agent-Token")):
-            return self._send_json(
-                {"error": self._device_refusal(method, path)}, 401)
+        agent_token_sent = bool(self.headers.get("X-Agent-Token"))
+        if self.headers.get("X-Device-Token") and not agent_token_sent:
+            return self._device_refusal(method, path)
+        # A phone's token was answered above, so this is a status token
+        # sent alone.
+        if self.headers.get("X-Status-Token") and not agent_token_sent:
+            return self._status_refusal(method, path)
         message = "missing or invalid X-Agent-Token"
         if query_params.get("token"):
             message += ("; ?token= is accepted on /api/events only -- "
                         "send the token as the X-Agent-Token header")
-        return self._send_json({"error": message}, 401)
+        return message
 
     @staticmethod
     def _device_refusal(method: str, path: str) -> str:
@@ -737,6 +821,17 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
                     "it was revoked -- pair the phone again")
         return ("a paired phone's X-Device-Token opens the photo-upload "
                 "routes only; everything else needs the X-Agent-Token")
+
+    @staticmethod
+    def _status_refusal(method: str, path: str) -> str:
+        """Why a companion's X-Status-Token was refused here."""
+        if (method, path) in _STATUS_TOKEN_ROUTES:
+            return ("this X-Status-Token is not one this agent issued, or "
+                    "it was revoked -- issue a new one with the "
+                    "X-Agent-Token (POST /api/status-tokens)")
+        return ("an X-Status-Token opens GET /api/capacity, /api/health "
+                "and /api/alerts only; everything else needs the "
+                "X-Agent-Token")
 
     def _send_json(self, payload, status: int = 200) -> None:
         """
@@ -884,7 +979,13 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         """
         The request's path, without a trailing slash, after storing its
         query string in self.query_params for the route to read.
+
+        Also where the per-request state starts again: do_GET and
+        do_POST both call this first, and on a keep-alive connection a
+        companion's status read must not leave the next request, which
+        may be anyone's, out of the access log.
         """
+        self.answered_for_status_token = False
         parsed_url = urllib.parse.urlparse(self.path)
         self.query_params = urllib.parse.parse_qs(parsed_url.query)
         return parsed_url.path.rstrip("/") or "/"
@@ -905,8 +1006,9 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         from the authenticated API -- so both are served without a
         token. That lets you bookmark the dashboard and be prompted for
         the token once. /api/events alone may take the token in the URL
-        (see _authorised), and a paired phone's token opens the photo
-        routes alone (see _authorised_device).
+        (see _authorised), a paired phone's token opens the photo
+        routes alone (see _authorised_device), and a companion's status
+        token the three status routes alone (see _authorised_status).
         """
         path = self._split_request_url()
         if path == "/api/ping":
@@ -950,6 +1052,7 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
             "/api/photos/stats": self._serve_photo_stats,
             "/api/photos/session": self._serve_photo_upload_progress,
             "/api/photos/devices": self._serve_paired_devices,
+            "/api/status-tokens": self._serve_status_tokens,
             "/api/pair": self._serve_pairing,
             "/api/pair.svg": self._serve_pairing_qr,
             "/api/events": self._stream_events,
@@ -992,6 +1095,8 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
             "/api/photos/chunk": self._serve_photo_upload_chunk,
             "/api/photos/finish": self._serve_photo_upload_finish,
             "/api/photos/devices/revoke": self._serve_paired_device_revoke,
+            "/api/status-tokens": self._serve_status_token_issue,
+            "/api/status-tokens/revoke": self._serve_status_token_revoke,
             "/api/identify": self._serve_identify,
             "/api/config/brightness": self._serve_brightness_write,
             "/api/config/spindown": self._serve_spindown_write,
@@ -1434,6 +1539,17 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         return self._send_json(
             {"devices": self.paired_devices.list_devices()})
 
+    def _serve_status_tokens(self) -> None:
+        """
+        The status tokens issued to companion services, for the PC to
+        show and to revoke by: id, name, when each was issued, and when
+        it was last used since the agent started. Never a token, nor a
+        token's digest. The admin token only: a companion has no
+        business seeing the others.
+        """
+        return self._send_json(
+            {"status_tokens": self.issued_status_tokens.list_tokens()})
+
     # -- POST: the agent's own actions ---------------------------------
 
     def _serve_backup_plan(self) -> None:
@@ -1672,6 +1788,64 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
                  "device_id": device_id}, 404)
         print("[pair] a paired phone was revoked", flush=True)
         return self._send_json({"ok": True, "device_id": device_id})
+
+    # Issuing a companion service's status token, and revoking one.
+
+    def _serve_status_token_issue(self) -> None:
+        """
+        Issue a read-only status token for a companion service:
+        {"token_name"} -> {"token_id", "token_name", "created_at",
+        "status_token"}.
+
+        The admin token only, and a POST: neither a link prefetcher nor
+        a cross-site form can send the admin token's header (see
+        _authorised), so neither can mint one. The answer holds the
+        only copy of the token, so nothing about it is printed: the
+        console gets the access log's request line and a note, never
+        the token or its name.
+        """
+        try:
+            body = self._read_json_body()
+        except (ValueError, UnicodeDecodeError) as exc:
+            return self._send_bad_json(exc)
+        try:
+            new_status_token = self.issued_status_tokens.issue(
+                body.get("token_name"))
+        except status_tokens.InvalidTokenNameError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        except status_tokens.StatusTokenLimitError as exc:
+            return self._send_json({"error": str(exc)}, 409)
+        except status_tokens.StatusTokensNotSavedError as exc:
+            return self._send_json({"error": str(exc)}, 500)
+        print("[status-token] a status token was issued; "
+              "GET /api/status-tokens lists it", flush=True)
+        return self._send_json(new_status_token)
+
+    def _serve_status_token_revoke(self) -> None:
+        """
+        Revoke one status token, {"token_id"}: it is refused from this
+        answer on, with no restart. The admin token, every phone and
+        every other status token are untouched.
+        """
+        try:
+            body = self._read_json_body()
+        except (ValueError, UnicodeDecodeError) as exc:
+            return self._send_bad_json(exc)
+        token_id = body.get("token_id")
+        if not isinstance(token_id, str) or not token_id:
+            return self._send_json(
+                {"error": "expected {\"token_id\": ...}, an id from "
+                          "GET /api/status-tokens"}, 400)
+        try:
+            revoked = self.issued_status_tokens.revoke(token_id)
+        except status_tokens.StatusTokensNotSavedError as exc:
+            return self._send_json({"error": str(exc)}, 500)
+        if not revoked:
+            return self._send_json(
+                {"error": "no status token has that token_id",
+                 "token_id": token_id}, 404)
+        print("[status-token] a status token was revoked", flush=True)
+        return self._send_json({"ok": True, "token_id": token_id})
 
     # -- POST: writes that reach the Drobo -----------------------------
 
@@ -3406,15 +3580,16 @@ class AgentHTTPServer(ThreadingHTTPServer):
 
 
 def build_http_server(config: dict, monitor, photo_store,
-                      paired_devices=None):
+                      paired_devices=None, issued_status_tokens=None):
     """Build the agent's HTTP server without starting it.
 
     The caller decides how it runs: run_agent.py serves it on the main
     thread until Ctrl+C, while the test suites serve it on a background
     thread and shut it down when their checks are done. The monitor,
-    photo store, paired phones and token go onto the handler class
-    because http.server makes a fresh handler for every connection, so
-    a second server built in the same process replaces the first one's.
+    photo store, paired phones, status tokens and token go onto the
+    handler class because http.server makes a fresh handler for every
+    connection, so a second server built in the same process replaces
+    the first one's.
 
     The port is claimed first, and the handler class is filled in only
     once it has been: a bind that fails (another agent on the port)
@@ -3425,6 +3600,9 @@ def build_http_server(config: dict, monitor, photo_store,
     the file beside config.json; left out, as the test suites that
     never pair a phone leave it, the phones are kept in memory only, so
     a test can never write into a real agent's folder.
+    `issued_status_tokens`, a status_tokens.StatusTokens, is the same:
+    the file beside config.json from run_agent.py, memory only when
+    left out.
     """
     bind_address = config["agent"]["bind"]
     port = int(config["agent"]["port"])
@@ -3434,5 +3612,8 @@ def build_http_server(config: dict, monitor, photo_store,
     _ApiRequestHandler.paired_devices = (
         paired_devices if paired_devices is not None
         else pairing.PairedDevices())
+    _ApiRequestHandler.issued_status_tokens = (
+        issued_status_tokens if issued_status_tokens is not None
+        else status_tokens.StatusTokens())
     _ApiRequestHandler.token = config["agent"]["token"]
     return httpd

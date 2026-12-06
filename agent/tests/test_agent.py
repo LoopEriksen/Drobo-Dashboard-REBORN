@@ -13,11 +13,13 @@ hardware needed, and no Drobo is contacted.
 Run this after changing anything under drobo_agent/ -- especially before
 switching the driver over to the real Drobo 5N.
 """
+import ast
 import atexit
 import contextlib
 import hashlib
 import html
 import http.client
+import inspect
 import io
 import json
 import os
@@ -28,6 +30,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import urllib.error
@@ -37,7 +40,7 @@ from xml.etree import ElementTree
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from drobo_agent import api, config, drivers, notify, pairing, qr  # noqa: E402
-from drobo_agent import photos, tester_notes  # noqa: E402
+from drobo_agent import photos, status_tokens, tester_notes  # noqa: E402
 from drobo_agent.models import (  # noqa: E402
     Capacity, DeviceInfo, DriveSlot, PackHealth, SEVERITY_CRITICAL, Snapshot)
 from drobo_agent.monitor import Monitor, _PACK_STATUS_BASELINE  # noqa: E402
@@ -87,9 +90,10 @@ BASE_URL = "http://127.0.0.1:7431"
 
 class _ManualClock:
     """
-    The paired phones' clock in this suite. It stands still until a
-    check moves it, so a pairing code's ten minutes can run out, and a
-    phone's minute between saves can pass, without the suite waiting.
+    The paired phones' and the status tokens' clock in this suite. It
+    stands still until a check moves it, so a pairing code's ten minutes
+    can run out, a phone's minute between saves can pass, and a status
+    token's last use can move, without the suite waiting.
     """
 
     def __init__(self, now_seconds):
@@ -103,13 +107,16 @@ pairing_clock = _ManualClock(1_800_000_000.0)
 paired_devices_path = os.path.join(temp_dir, "paired_devices.json")
 paired_devices = pairing.PairedDevices(paired_devices_path,
                                        clock=pairing_clock)
+status_tokens_path = os.path.join(temp_dir, "status_tokens.json")
+issued_status_tokens = status_tokens.StatusTokens(status_tokens_path,
+                                                  clock=pairing_clock)
 
 monitor = Monitor(agent_config, notify.build(agent_config["notify"]))
 photo_store = PhotoStore(agent_config["photos"])
 photo_store.load()
 monitor.start()
 http_server = api.build_http_server(agent_config, monitor, photo_store,
-                                    paired_devices)
+                                    paired_devices, issued_status_tokens)
 threading.Thread(target=http_server.serve_forever, daemon=True).start()
 time.sleep(1.2)
 
@@ -1318,6 +1325,970 @@ _CHANGES_TO_A_DROBO = (
     ("/api/droboapps/action", {"name": "SomeApp", "action": "Stop"}),
     ("/api/identify", {}),
 )
+
+
+print("\n== a status token for companion services ==")
+# A companion service is another program on the owner's own machine or
+# network that reads the Drobo's health from the agent; the first is
+# the photo server of Drobo Pic REBORN, the maintainer's separate photo
+# project, private for now. It gets a status token of its own, which
+# opens GET /api/capacity, /api/health and /api/alerts and nothing
+# else, so it can neither reach the Drobo nor change anything:
+# not the Drobo, not config.json, not the photo library, not pairing,
+# not the status tokens themselves. These checks hold it to that from
+# every side. While the refusals are swept, every SDK function a route
+# could reach a device or a network through is a recorder, so a gate
+# that let a request through would be recorded here, not sent; and the
+# simulator has no address to send to anyway.
+
+
+def post_json(path, body, headers=None):
+    """
+    call() with `body` POSTed as JSON (bytes are sent as they are), and
+    the admin token unless `headers` replaces it.
+    """
+    body_bytes = (body if isinstance(body, bytes)
+                  else json.dumps(body).encode())
+    request_headers = {"Content-Type": "application/json"}
+    request_headers.update(headers or {})
+    return call(path, data=body_bytes, headers=request_headers,
+                method="POST")
+
+
+def issue_status_token(token_name, headers=None):
+    """POST /api/status-tokens {"token_name"}: (status, reply)."""
+    return post_json("/api/status-tokens", {"token_name": token_name},
+                     headers)
+
+
+def revoke_status_token(token_id, headers=None):
+    """POST /api/status-tokens/revoke {"token_id"}: (status, reply)."""
+    return post_json("/api/status-tokens/revoke", {"token_id": token_id},
+                     headers)
+
+
+def status_call(path, status_token, data=None, headers=None, method=None):
+    """call(), sent the way a companion service sends it: its status
+    token in X-Status-Token, and no admin token.
+    """
+    companion_headers = {"X-Agent-Token": "", "X-Status-Token": status_token}
+    companion_headers.update(headers or {})
+    return call(path, data=data, headers=companion_headers, method=method)
+
+
+def read_saved_status_tokens():
+    """The status-token file's text, or "" when there is none."""
+    if not os.path.exists(status_tokens_path):
+        return ""
+    with open(status_tokens_path, encoding="utf-8") as tokens_file:
+        return tokens_file.read()
+
+
+def listed_status_tokens():
+    """The status tokens as GET /api/status-tokens lists them, or []."""
+    status, reply = call("/api/status-tokens")
+    return reply.get("status_tokens", []) if status == 200 else []
+
+
+def listed_status_token(token_id):
+    """One status token as GET /api/status-tokens lists it, or {}."""
+    return next((entry for entry in listed_status_tokens()
+                 if entry.get("token_id") == token_id), {})
+
+
+def status_or_error(send, *args, **kwargs):
+    """
+    send(*args, **kwargs), or (the exception, None) when no answer
+    could be read: a gate that raises drops the connection, and that
+    must fail one check, not end the suite.
+    """
+    try:
+        return send(*args, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - any failure is the finding
+        return repr(exc), None
+
+
+def _masked(text):
+    """
+    `text` with the companion's status token replaced, so that a
+    failing check never prints it: this file echoes no token, pass or
+    fail.
+    """
+    if not companion_status_token:
+        return text
+    return text.replace(companion_status_token, "<the status token>")
+
+
+def _shown_without(presented_token, reply):
+    """`reply` as text, with `presented_token` written as a placeholder
+    so that a failing check never prints the token it caught."""
+    reply_text = json.dumps(reply)
+    if not presented_token:
+        return reply_text
+    return reply_text.replace(presented_token, "<the token sent>")
+
+
+def _status_token_file_fingerprint():
+    """(the status-token file's bytes, when it was last written), or
+    (b"", 0) when there is none."""
+    if not os.path.exists(status_tokens_path):
+        return b"", 0
+    with open(status_tokens_path, "rb") as tokens_file:
+        return tokens_file.read(), os.stat(status_tokens_path).st_mtime_ns
+
+
+def _without_last_seen(alerts):
+    """The alerts without last_seen, which moves on every poll."""
+    return [{field: value for field, value in alert.items()
+             if field != "last_seen"} for alert in alerts]
+
+
+def _raw_get(request_target, header_bytes):
+    """
+    One GET request's bytes, exactly as given: urllib sends no header
+    byte above 0x7f, and escapes what it puts in a URL.
+    """
+    return (b"GET " + request_target + b" HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            + header_bytes + b"Connection: close\r\n\r\n")
+
+
+def _read_until_closed(raw_socket):
+    """Everything the agent sends on `raw_socket` until it closes it."""
+    received = b""
+    while chunk := raw_socket.recv(4096):
+        received += chunk
+    return received
+
+
+def raw_answer(request_target, header_bytes=b""):
+    """(status, the JSON body or None) of one GET sent byte for byte."""
+    with socket.create_connection(("127.0.0.1", 7431),
+                                  timeout=10) as raw_socket:
+        raw_socket.sendall(_raw_get(request_target, header_bytes))
+        answer = _read_until_closed(raw_socket)
+    head, _separator, body = answer.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].split()
+    status = int(status_line[1]) if len(status_line) > 1 else 0
+    try:
+        return status, json.loads(body)
+    except ValueError:
+        return status, None
+
+
+def raw_status(request_target, header_bytes=b""):
+    """
+    The status of one GET sent byte for byte, read from its status line
+    only: an event stream let in by mistake would never end.
+    """
+    with socket.create_connection(("127.0.0.1", 7431),
+                                  timeout=10) as raw_socket:
+        raw_socket.sendall(_raw_get(request_target, header_bytes))
+        status_line = raw_socket.makefile("rb").readline().split()
+    return int(status_line[1]) if len(status_line) > 1 else 0
+
+
+class _AttributeNames:
+    """
+    Stands in for a request handler, so that its route tables can be
+    read without a request: every attribute it is asked for is its own
+    name, so each route maps to the name of the method serving it.
+    """
+
+    def __getattr__(self, attribute_name):
+        return attribute_name
+
+
+#: Every GET and POST route with a fixed path, and the name of the
+#: method serving it, read from the handler's own tables: a route added
+#: later is swept below without anyone having to remember it.
+_GET_ROUTE_HANDLERS = api._ApiRequestHandler._get_routes(_AttributeNames())
+_POST_ROUTE_HANDLERS = api._ApiRequestHandler._post_routes(_AttributeNames())
+
+#: Every SDK function a route reaches a device or a network through, as
+#: (module, name): the command port's reads and writes, the Identify
+#: blink, and discovery's mDNS, identity check and network search.
+_FUNCTIONS_THAT_REACH_OUT = (
+    (config_cmd, "get_config"), (sharewrite, "delete_share"),
+    (sharewrite, "create_share"), (sharewrite, "set_share_user_access"),
+    (droboapps, "set_dimming"), (droboapps, "set_spindown"),
+    (droboapps, "disable_spindown"), (droboapps, "droboapps_action"),
+    (droboapps, "get_droboapps"), (droboapps, "get_dimming"),
+    (droboapps, "get_demo_mode"), (drobosync, "summary"),
+    (nasd_identify, "identify"), (discovery, "discover_mdns"),
+    (discovery, "verify_candidate"), (discovery, "search_networks"),
+)
+
+#: The reads the real driver polls a Drobo with. The simulator uses none
+#: of them, so a call recorded while they are recorders came from a
+#: route.
+_FUNCTIONS_THAT_POLL = (
+    (esatm, "read_snapshot"), (sysinfo, "get_sysinfo_and_performance"),
+    (eventlog, "get_event_log"),
+)
+
+#: Everything that saves: config.json both ways, the paired phones, the
+#: status tokens, and the photo library's files. The library index's own
+#: save is left out because a timer the photo checks armed may still
+#: call it; every route that changes the index goes through these.
+_FUNCTIONS_THAT_SAVE = (
+    (config, "save"), (api, "save_drobo_settings"),
+    (pairing.PairedDevices, "_save_locked"),
+    (status_tokens.StatusTokens, "_save_locked"),
+    (PhotoStore, "ingest"), (PhotoStore, "begin"), (PhotoStore, "append"),
+    (PhotoStore, "finish"), (PhotoStore, "rescan"),
+    (PhotoStore, "_write_atomically"),
+)
+
+
+def _set_trip_wires(targets):
+    """
+    Replace each (owner, name) in `targets` with a recorder that notes
+    the call in _device_calls and sends and saves nothing. Returns what
+    was there, for _remove_trip_wires: read with getattr_static, so a
+    staticmethod goes back as one.
+    """
+    originals = [inspect.getattr_static(owner, name)
+                 for owner, name in targets]
+    for owner, name in targets:
+        setattr(owner, name, _record_device_call(name, {}))
+    return originals
+
+
+def _remove_trip_wires(targets, originals):
+    """Put back what _set_trip_wires replaced."""
+    for (owner, name), original in zip(targets, originals):
+        setattr(owner, name, original)
+
+
+def _photo_folder_listing():
+    """Every file under the photo folder: (path, size, last written)."""
+    listing = []
+    for folder, _subfolders, file_names in os.walk(photo_dir):
+        for file_name in file_names:
+            file_stat = os.stat(os.path.join(folder, file_name))
+            listing.append((os.path.join(folder, file_name),
+                            file_stat.st_size, file_stat.st_mtime_ns))
+    return sorted(listing)
+
+
+def _what_a_write_would_change():
+    """
+    Everything a request let in by mistake could change without
+    reaching a device: config.json, the paired phones and the status
+    tokens as saved, the photo folder, the alerts standing, and the
+    write fault armed in the simulator. The photo index is flushed
+    first, so a save the photo checks left pending is not counted as a
+    change.
+    """
+    photo_store.flush()
+    with open(config_path, "rb") as config_file:
+        config_bytes = config_file.read()
+    return {"config.json": config_bytes,
+            "paired phones": read_saved_devices(),
+            "status tokens": read_saved_status_tokens(),
+            "photo folder": _photo_folder_listing(),
+            "alerts standing": sorted(alert["key"] for alert
+                                      in monitor.active_alerts()),
+            "simulated write fault": monitor.driver._write_fault}
+
+
+def _dotted_self_attribute(node):
+    """"self.a.b" for an attribute chain starting at self, or None."""
+    attribute_names = []
+    while isinstance(node, ast.Attribute):
+        attribute_names.append(node.attr)
+        node = node.value
+    if not (isinstance(node, ast.Name) and node.id == "self"):
+        return None
+    return ".".join(["self"] + attribute_names[::-1])
+
+
+def _what_a_method_reaches(method):
+    """
+    (every self.x.y its source names, every one of api's own globals it
+    uses): everything a route's handler can touch, read from its
+    source, so a write added to a status route is caught before anyone
+    runs it.
+    """
+    method_tree = ast.parse(textwrap.dedent(inspect.getsource(method)))
+    self_attributes, api_globals = set(), set()
+    for node in ast.walk(method_tree):
+        dotted_name = _dotted_self_attribute(node)
+        if dotted_name not in (None, "self"):
+            self_attributes.add(dotted_name)
+        if isinstance(node, ast.Name) and node.id in vars(api):
+            api_globals.add(node.id)
+    return self_attributes, api_globals
+
+
+_COMPANION_DOC_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "docs",
+    "companion-services.md")
+
+
+def _read_text(path):
+    """The text of the file at `path`, or "" when it cannot be read."""
+    try:
+        with open(path, encoding="utf-8") as text_file:
+            return text_file.read()
+    except OSError:
+        return ""
+
+
+def documented_sections(document_text):
+    """{"## heading" or "### heading": the text under it, up to the
+    next such heading}."""
+    parts = re.split(r"^(#{2,3} .*)$", document_text, flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def table_keys(section_text):
+    """The backticked first column of every table row in a section."""
+    return re.findall(r"^\| `([^`]+)` \|", section_text, flags=re.M)
+
+
+def documented_route_keys(sections):
+    """{path: the keys its table lists}, for each "### `GET /api/...`"
+    heading."""
+    route_keys = {}
+    for heading, section_text in sections.items():
+        route_match = re.fullmatch(r"### `GET (/api/[\w/-]+)`",
+                                   heading.strip())
+        if route_match:
+            route_keys[route_match.group(1)] = table_keys(section_text)
+    return route_keys
+
+
+def documented_key_present(key, answer):
+    """
+    Whether `answer` carries `key`. "alerts[].severity" means that
+    every element of answer["alerts"] carries "severity", and that
+    there is at least one: an empty list would prove nothing.
+    """
+    if not isinstance(answer, dict):
+        return False
+    list_name, _brackets, element_key = key.partition("[].")
+    if not element_key:
+        return key in answer
+    elements = answer.get(list_name)
+    return bool(elements) and all(element_key in element
+                                  for element in elements)
+
+
+def _alert_key_pattern(alert_key):
+    """
+    An alert key with its variable part, {drive.bay} in the code or
+    <bay> in the doc, written as <>, so the two can be compared.
+    """
+    return re.sub(r"\{[^}]*\}|<[^>]*>", "<>", alert_key)
+
+
+def documented_pack_status_fields(alert_keys_text):
+    """
+    The raw pack status codes the Alert keys section names for
+    pack-status-<field>: every backticked name in the sentence that
+    begins "`<field>` is", up to the end of its paragraph.
+
+    _alert_key_pattern folds every field into one <>, so the id check
+    cannot see them; a companion matches these ids by name, so a code
+    monitor.py starts or stops comparing has to reach the page too.
+    """
+    sentence_match = re.search(r"`<field>` is\s(.*?)\n\n",
+                               alert_keys_text, flags=re.S)
+    if sentence_match is None:
+        return set()
+    return set(re.findall(r"`([a-z_]+)`", sentence_match.group(1)))
+
+
+# -- issuing, listing and revoking ------------------------------------
+
+_captured_console = io.StringIO()
+with contextlib.redirect_stdout(_captured_console):
+    status, _issued = issue_status_token("  my photo server  ")
+companion_status_token = _issued.get("status_token") or ""
+companion_token_id = _issued.get("token_id") or ""
+_issue_note = _captured_console.getvalue()
+check("the admin token issues a status token: an id, the name trimmed, "
+      "when, and a 43-character token; the console gets a note with "
+      "neither the token nor the name",
+      status == 200
+      and sorted(_issued) == ["created_at", "status_token", "token_id",
+                              "token_name"]
+      and len(companion_status_token) == 43
+      and re.fullmatch(r"[0-9a-f]{16}", companion_token_id) is not None
+      and _issued.get("token_name") == "my photo server"
+      and _issued.get("created_at") == int(pairing_clock.now_seconds)
+      and "[status-token] a status token was issued" in _issue_note
+      and companion_status_token not in _issue_note
+      and "my photo server" not in _issue_note,
+      (status, sorted(_issued), _masked(_issue_note)))
+
+_companion_token_sha256 = hashlib.sha256(
+    companion_status_token.encode()).hexdigest()
+_saved_text = read_saved_status_tokens()
+check("-- the file beside config.json keeps the token's SHA-256, never "
+      "the token, and no last use",
+      bool(companion_status_token)
+      and _companion_token_sha256 in _saved_text
+      and companion_status_token not in _saved_text
+      and "last_used_at" not in _saved_text
+      and status_tokens.path_beside_config(config_path)
+      == status_tokens_path
+      and status_tokens.path_beside_config(
+          os.path.join(temp_dir, "config.mock.json"))
+      == os.path.join(temp_dir, "status_tokens.mock.json"),
+      _masked(_saved_text))
+
+status, _listed_body = call("/api/status-tokens", raw=True)
+_listed_text = (_listed_body.decode("utf-8")
+                if isinstance(_listed_body, bytes) else "")
+_listed = json.loads(_listed_text or "{}").get("status_tokens", [])
+_companion_entry = next((entry for entry in _listed
+                         if entry.get("token_id") == companion_token_id),
+                        {})
+check("-- and the list shows each token's id, name, issue and last use, "
+      "never the token or its digest",
+      status == 200 and bool(_listed)
+      and all(sorted(entry) == sorted(status_tokens.LISTED_FIELDS)
+              for entry in _listed)
+      and _companion_entry.get("token_name") == "my photo server"
+      and "last_used_at" in _companion_entry
+      and _companion_entry["last_used_at"] is None
+      and bool(companion_status_token)
+      and companion_status_token not in _listed_text
+      and _companion_token_sha256 not in _listed_text,
+      _masked(_listed_text))
+
+_saved_before_refusals = read_saved_status_tokens()
+_name_refusals = [post_json("/api/status-tokens", {})[0]] + [
+    issue_status_token(refused_name)[0]
+    for refused_name in (7, "   ", "two\nlines", "‮enohp", "x" * 65)]
+_saved_after_refusals = read_saved_status_tokens()
+status, _second_issued = issue_status_token("K" * 64)
+second_status_token = _second_issued.get("status_token") or ""
+second_token_id = _second_issued.get("token_id") or ""
+check("a token's name is required, printable and 64 characters at most "
+      "(400, and nothing saved); 64 characters is accepted",
+      _name_refusals == [400] * 6
+      and _saved_after_refusals == _saved_before_refusals
+      and status == 200 and bool(second_status_token),
+      (_name_refusals, status))
+
+_saved_before_refusals = read_saved_status_tokens()
+_body_refusals = [post_json("/api/status-tokens", body)[0]
+                  for body in (b"[]", b"1", b"null", b"not json")]
+check("a body that is not a JSON object is a 400, and saves nothing",
+      _body_refusals == [400] * 4
+      and read_saved_status_tokens() == _saved_before_refusals,
+      _body_refusals)
+
+_filler_statuses = [
+    issue_status_token(f"filler {filler_number}")[0]
+    for filler_number in range(status_tokens.MAX_STATUS_TOKENS - 2)]
+_saved_at_limit = read_saved_status_tokens()
+_one_too_many_status, _one_too_many = issue_status_token("one too many")
+_saved_after_one_too_many = read_saved_status_tokens()
+_filler_ids = [entry["token_id"] for entry in listed_status_tokens()
+               if entry["token_name"].startswith("filler")]
+_room_status = revoke_status_token(_filler_ids[0])[0] if _filler_ids else 0
+_after_room_status = issue_status_token("filler again")[0]
+_tidy_statuses = [revoke_status_token(entry["token_id"])[0]
+                  for entry in listed_status_tokens()
+                  if entry["token_name"].startswith("filler")]
+check("the ninth status token is refused (409) and saves nothing, and "
+      "revoking one makes room for the next",
+      _filler_statuses == [200] * (status_tokens.MAX_STATUS_TOKENS - 2)
+      and _one_too_many_status == 409
+      and "revoke one" in _one_too_many.get("error", "")
+      and _saved_after_one_too_many == _saved_at_limit
+      and _room_status == 200 and _after_room_status == 200
+      and _tidy_statuses == [200] * (status_tokens.MAX_STATUS_TOKENS - 2)
+      and [entry["token_id"] for entry in listed_status_tokens()]
+      == [companion_token_id, second_token_id],
+      (_filler_statuses, _one_too_many_status, _room_status,
+       _after_room_status, _tidy_statuses))
+
+
+def _admin_route_statuses(credential_headers, query=""):
+    """
+    What issuing, listing and revoking each answer when sent with
+    `credential_headers` (and `query` on the URL) in place of the
+    admin token's header. The revoke names the second token, so one
+    that was let in would show in the list.
+    """
+    request_headers = {"X-Agent-Token": "",
+                       "Content-Type": "application/json"}
+    request_headers.update(credential_headers)
+    issue_body = json.dumps({"token_name": "let in by mistake"}).encode()
+    revoke_body = json.dumps({"token_id": second_token_id}).encode()
+    return [
+        call("/api/status-tokens" + query, data=issue_body,
+             headers=request_headers, method="POST")[0],
+        call("/api/status-tokens" + query, headers=request_headers)[0],
+        call("/api/status-tokens/revoke" + query, data=revoke_body,
+             headers=request_headers, method="POST")[0]]
+
+
+_saved_before_refusals = read_saved_status_tokens()
+_listed_before_refusals = listed_status_tokens()
+_admin_route_refusals = {
+    "a status token": _admin_route_statuses(
+        {"X-Status-Token": companion_status_token}),
+    "a phone's token": _admin_route_statuses(
+        {"X-Device-Token": second_device_token}),
+    "no token": _admin_route_statuses({}),
+    "the admin token in ?token=": _admin_route_statuses(
+        {}, query=f"?token={TOKEN}"),
+}
+check("issuing, listing and revoking status tokens take the admin token's "
+      "header only: a status token, a phone's token, no token and ?token= "
+      "are each refused (401), and nothing changes",
+      bool(companion_status_token) and bool(second_device_token)
+      and all(statuses == [401, 401, 401]
+              for statuses in _admin_route_refusals.values())
+      and read_saved_status_tokens() == _saved_before_refusals
+      and listed_status_tokens() == _listed_before_refusals,
+      _admin_route_refusals)
+
+_unknown_status, _unknown_reply = revoke_status_token("0123456789abcdef")
+_malformed_statuses = [
+    post_json("/api/status-tokens/revoke", body)[0]
+    for body in ({}, {"token_id": 5}, {"token_id": ""}, b"[]",
+                 b"not json")]
+check("revoking an id no status token has is a 404, and a malformed "
+      "revoke a 400",
+      _unknown_status == 404
+      and _unknown_reply.get("error") == "no status token has that token_id"
+      and _malformed_statuses == [400] * 5,
+      (_unknown_status, _unknown_reply, _malformed_statuses))
+
+# -- using it ----------------------------------------------------------
+# A drive fails in the simulator first, so the alerts compared below are
+# not an empty list, which would prove nothing about what each carries.
+call("/api/mock/fail/3", data=b"", method="POST")
+
+_status_route_answers = {
+    path: status_call(path, companion_status_token)
+    for path in ("/api/capacity", "/api/health", "/api/alerts",
+                 "/api/alerts?all=1", "/api/capacity/")}
+check("a status token opens /api/capacity, /api/health and /api/alerts, "
+      "with ?all=1 and with a trailing slash too",
+      bool(companion_status_token)
+      and all(status == 200
+              for status, _reply in _status_route_answers.values()),
+      {path: answer[0] for path, answer in _status_route_answers.items()})
+
+_companion_capacity = status_call("/api/capacity", companion_status_token)[1]
+_admin_capacity = call("/api/capacity")[1]
+_companion_health = status_call("/api/health", companion_status_token)[1]
+_admin_health = call("/api/health")[1]
+_companion_alerts = status_call("/api/alerts",
+                                companion_status_token)[1].get("alerts", [])
+_admin_alerts = call("/api/alerts")[1].get("alerts", [])
+check("-- and is answered exactly as the admin token is (the simulated "
+      "capacity creeps, so its keys are compared)",
+      bool(_admin_capacity)
+      and sorted(_companion_capacity) == sorted(_admin_capacity)
+      and _companion_health == _admin_health
+      and _without_last_seen(_companion_alerts)
+      == _without_last_seen(_admin_alerts)
+      and any(alert.get("key") == "drive-failed-3"
+              for alert in _admin_alerts),
+      (sorted(_companion_capacity), _companion_health, _companion_alerts))
+
+# The companion doc is checked against real answers while the drive is
+# still failed, so every alert field it names has an alert to be in.
+_companion_doc = _read_text(_COMPANION_DOC_PATH)
+_documented_routes = documented_route_keys(
+    documented_sections(_companion_doc))
+_documented_answers = {path: status_call(path, companion_status_token)[1]
+                       for path in _documented_routes}
+_undocumented_keys = {
+    path: [key for key in keys
+           if not documented_key_present(key, _documented_answers[path])]
+    for path, keys in _documented_routes.items()}
+_documented_alert_keys = {
+    _alert_key_pattern(alert_key) for alert_key in table_keys(
+        documented_sections(_companion_doc).get("### Alert keys", ""))}
+_raised_alert_keys = {
+    _alert_key_pattern(alert_key) for alert_key in re.findall(
+        r'seen\[f?"([^"]+)"\]', _read_text(inspect.getsourcefile(Monitor)))}
+check("docs/companion-services.md lists exactly the three routes, every "
+      "key it names is in the agent's answer, and its alert ids are "
+      "exactly the ones monitor.py can raise",
+      "X-Status-Token" in _companion_doc
+      and {("GET", path) for path in _documented_routes}
+      == set(api._STATUS_TOKEN_ROUTES)
+      and all(_documented_routes.values())
+      and not any(_undocumented_keys.values())
+      and bool(_raised_alert_keys)
+      and _documented_alert_keys == _raised_alert_keys,
+      (sorted(_documented_routes), _undocumented_keys,
+       sorted(_documented_alert_keys ^ _raised_alert_keys)))
+_documented_pack_fields = documented_pack_status_fields(
+    documented_sections(_companion_doc).get("### Alert keys", ""))
+check("-- and the raw pack status codes it names for pack-status-<field> "
+      "are exactly the ones monitor.py compares",
+      _documented_pack_fields == set(_PACK_STATUS_BASELINE),
+      sorted(_documented_pack_fields ^ set(_PACK_STATUS_BASELINE)))
+call("/api/mock/reset", data=b"", method="POST")
+
+_last_used_before = listed_status_token(companion_token_id).get(
+    "last_used_at")
+_fingerprint_before_reads = _status_token_file_fingerprint()
+pairing_clock.now_seconds += 5
+_burst_statuses = [status_call(path, companion_status_token)[0]
+                   for _round in range(5)
+                   for path in ("/api/capacity", "/api/health",
+                                "/api/alerts")]
+_last_used_after = listed_status_token(companion_token_id).get(
+    "last_used_at")
+check("using it moves its last use in the list, and leaves the file on "
+      "disk exactly as it was",
+      _burst_statuses == [200] * 15
+      and isinstance(_last_used_before, int)
+      and _last_used_after == _last_used_before + 5
+      and bool(_fingerprint_before_reads[0])
+      and _status_token_file_fingerprint() == _fingerprint_before_reads,
+      (_burst_statuses, _last_used_before, _last_used_after))
+
+# Both sweeps send what the route would act on, so a request let in by
+# mistake would do something visible: the shares, settings and app
+# changes, a token issued or the companion's own revoked, the second
+# phone unpaired, the simulator's drive failed and its writes armed
+# (reset first, so it cannot undo the other two). The companion's own
+# revoke goes last: let in, it would end the token and leave every
+# route after it untried.
+_plausible_bodies = dict(_CHANGES_TO_A_DROBO)
+_plausible_bodies.update({
+    "/api/status-tokens": {"token_name": "issued by a companion"},
+    "/api/status-tokens/revoke": {"token_id": companion_token_id},
+    "/api/photos/devices/revoke": {
+        "device_id": second_claim.get("device_id", "")},
+    "/api/photos/have": {"hashes": ["0" * 64]},
+    "/api/drobo/select": {"host": "192.0.2.10"},
+    "/api/mock/sign-in": {"share": "Photos", "username": "admin",
+                          "password": "sample-password"},
+})
+_swept_get_paths = [path for path in _GET_ROUTE_HANDLERS
+                    if ("GET", path) not in api._STATUS_TOKEN_ROUTES
+                    and path != "/api/events"] + ["/api/nope"]
+_swept_post_paths = sorted(
+    list(_POST_ROUTE_HANDLERS) + ["/api/mock/reset", "/api/mock/fail/3",
+                                  "/api/mock/write/hangs_up"],
+    key=lambda path: path == "/api/status-tokens/revoke")
+_device_calls_before_sweeps = len(_device_calls)
+_state_before_sweeps = _what_a_write_would_change()
+_trip_wire_originals = _set_trip_wires(_FUNCTIONS_THAT_REACH_OUT)
+try:
+    _get_refusals = {
+        path: status_or_error(status_call, path, companion_status_token)[0]
+        for path in _swept_get_paths}
+    _get_refusals["/api/events"] = event_stream_status(
+        {"X-Status-Token": companion_status_token})
+    _device_calls_after_get_sweep = len(_device_calls)
+    _post_refusals = {
+        path: status_or_error(
+            status_call, path, companion_status_token, method="POST",
+            data=json.dumps(_plausible_bodies.get(path, {})).encode(),
+            headers={"Content-Type": "application/json"})[0]
+        for path in _swept_post_paths}
+finally:
+    _remove_trip_wires(_FUNCTIONS_THAT_REACH_OUT, _trip_wire_originals)
+_state_after_sweeps = _what_a_write_would_change()
+_changed_by_sweeps = sorted(
+    part for part, value in _state_after_sweeps.items()
+    if value != _state_before_sweeps.get(part))
+check("a status token is refused (401) on every other GET route, the event "
+      "stream and a route that does not exist included, and reads "
+      "nothing from a device",
+      bool(companion_status_token)
+      and len(_get_refusals)
+      == len(_GET_ROUTE_HANDLERS) - len(api._STATUS_TOKEN_ROUTES) + 1
+      and set(_get_refusals.values()) == {401}
+      and _device_calls_after_get_sweep == _device_calls_before_sweeps,
+      (_get_refusals, _device_calls[_device_calls_before_sweeps:]))
+check("-- and on every POST, each sent with a body it would act on, and "
+      "nothing changes: no device call, and config.json, the phones, the "
+      "tokens, the photo folder, the alerts and the simulator stay as "
+      "they were",
+      bool(companion_status_token)
+      and len(_post_refusals) == len(_swept_post_paths)
+      and set(_post_refusals.values()) == {401}
+      and len(_device_calls) == _device_calls_before_sweeps
+      and _changed_by_sweeps == [],
+      (_post_refusals, _changed_by_sweeps,
+       _device_calls[_device_calls_before_sweeps:]))
+
+# The status token under another token's header goes both to a route
+# that header opens and to one the status token opens, so neither the
+# phones' gate nor the status gate can read a header not its own.
+_confused_statuses = {
+    "the status token as X-Agent-Token": call(
+        "/api/capacity",
+        headers={"X-Agent-Token": companion_status_token})[0],
+    "the status token as X-Device-Token, on a phone's route": phone_call(
+        "/api/photos/stats", companion_status_token)[0],
+    "the status token as X-Device-Token, on a status route": phone_call(
+        "/api/capacity", companion_status_token)[0],
+    "the admin token as X-Status-Token": status_call(
+        "/api/capacity", TOKEN)[0],
+    "a phone's token as X-Status-Token": status_call(
+        "/api/capacity", second_device_token)[0],
+}
+check("no token is taken for another: the status token as X-Agent-Token "
+      "or X-Device-Token (on a phone's route and on a status route), and "
+      "the admin token or a phone's as X-Status-Token, are each refused",
+      bool(companion_status_token) and bool(second_device_token)
+      and set(_confused_statuses.values()) == {401},
+      _confused_statuses)
+
+_captured_console = io.StringIO()
+with contextlib.redirect_stdout(_captured_console):
+    _url_token_statuses = {
+        "?token=": call(f"/api/capacity?token={companion_status_token}",
+                        headers={"X-Agent-Token": ""})[0],
+        "?status_token=": call(
+            f"/api/capacity?status_token={companion_status_token}",
+            headers={"X-Agent-Token": ""})[0],
+        "/api/events?token=": raw_status(
+            f"/api/events?token={companion_status_token}".encode(),
+            b"Accept: text/event-stream\r\n"),
+    }
+_url_token_log = _captured_console.getvalue()
+check("a status token in the URL opens nothing: ?token=, ?status_token= "
+      "and /api/events?token= are each refused (401)",
+      bool(companion_status_token)
+      and set(_url_token_statuses.values()) == {401},
+      _url_token_statuses)
+check("-- and the access log prints each of those refusals with the token "
+      "scrubbed out",
+      bool(companion_status_token)
+      and companion_status_token not in _url_token_log
+      and "/api/capacity?token=<redacted>" in _url_token_log
+      and "/api/capacity?status_token=<redacted>" in _url_token_log
+      and "/api/events?token=<redacted>" in _url_token_log,
+      _masked(_url_token_log))
+
+# One keep-alive connection: the status read, then a request anyone may
+# make, then the status token on a route it does not open. The flag
+# that keeps a status read out of the log is per request, so the second
+# request must be logged even though it shares the first one's handler.
+_keep_alive_connection = http.client.HTTPConnection("127.0.0.1", 7431,
+                                                    timeout=10)
+_keep_alive_statuses, _keep_alive_ports = [], []
+_captured_console = io.StringIO()
+with contextlib.redirect_stdout(_captured_console):
+    for _path, _headers in (
+            ("/api/capacity", {"X-Status-Token": companion_status_token}),
+            ("/api/ping", {}),
+            ("/api/status", {"X-Status-Token": companion_status_token})):
+        _keep_alive_connection.request("GET", _path, headers=_headers)
+        _keep_alive_response = _keep_alive_connection.getresponse()
+        _keep_alive_response.read()
+        _keep_alive_statuses.append(_keep_alive_response.status)
+        _keep_alive_ports.append(
+            _keep_alive_connection.sock.getsockname()[1]
+            if _keep_alive_connection.sock else None)
+_keep_alive_connection.close()
+_keep_alive_log = _captured_console.getvalue()
+check("a status token's routine 200 is left out of the access log; its "
+      "401 is not, and nor is the next request on the same connection",
+      _keep_alive_statuses == [200, 200, 401]
+      and None not in _keep_alive_ports and len(set(_keep_alive_ports)) == 1
+      and '"GET /api/capacity HTTP/1.1"' not in _keep_alive_log
+      and '"GET /api/ping HTTP/1.1" 200' in _keep_alive_log
+      and '"GET /api/status HTTP/1.1" 401' in _keep_alive_log,
+      (_keep_alive_statuses, _keep_alive_ports, _masked(_keep_alive_log)))
+
+_captured_console = io.StringIO()
+with (contextlib.redirect_stdout(_captured_console),
+      contextlib.redirect_stderr(_captured_console)):
+    _odd_token_answers = {
+        "never issued": status_or_error(status_call, "/api/capacity",
+                                        "N" * 43),
+        "empty": status_or_error(status_call, "/api/capacity", ""),
+        "4096 characters": status_or_error(status_call, "/api/capacity",
+                                           "L" * 4096),
+        "bytes that are not text": raw_answer(
+            b"/api/capacity", b"X-Status-Token: \xe9\xff\r\n"),
+    }
+check("a status token never issued, empty, 4096 characters long or not "
+      "text at all is a clean 401 with a reason, never a traceback",
+      all(status == 401 and isinstance(reply, dict)
+          and bool(reply.get("error"))
+          for status, reply in _odd_token_answers.values())
+      and "Traceback" not in _captured_console.getvalue(),
+      ({name: answer[0] for name, answer in _odd_token_answers.items()},
+       _captured_console.getvalue()))
+
+_revoke_status, _revoke_reply = revoke_status_token(second_token_id)
+_revoked_status = status_call("/api/capacity", second_status_token)[0]
+_kept_status = status_call("/api/capacity", companion_status_token)[0]
+check("a revoked status token is refused from the very next request, with "
+      "no restart, while another keeps working",
+      bool(second_status_token) and _revoke_status == 200
+      and _revoked_status == 401 and _kept_status == 200
+      and second_token_id not in read_saved_status_tokens()
+      and listed_status_token(second_token_id) == {},
+      (_revoke_status, _revoke_reply, _revoked_status, _kept_status))
+
+_revoked_reply = status_call("/api/health", second_status_token)[1]
+_wrong_route_reply = status_call("/api/status", companion_status_token)[1]
+check("the 401 says why: a revoked token is not one this agent issued, or "
+      "was revoked, and a good one opens the three status routes only",
+      "not one this agent issued, or it was revoked"
+      in _revoked_reply.get("error", "")
+      and "opens GET /api/capacity, /api/health and /api/alerts only"
+      in _wrong_route_reply.get("error", ""),
+      (_revoked_reply, _wrong_route_reply))
+
+# A 401 goes back only to whoever sent the token, who holds it already;
+# but one that repeated it would carry it into every place that answer
+# is shown or kept. Every kind of refusal a status token meets: a route
+# it does not open, a POST (to an id no token has, so a gate that let
+# it through would still change nothing), revoked, never issued, and
+# far too long.
+_refusals_with_their_token = {
+    "a route it does not open": (companion_status_token,
+                                 _wrong_route_reply),
+    "a POST": (companion_status_token, status_or_error(
+        status_call, "/api/status-tokens/revoke", companion_status_token,
+        data=json.dumps({"token_id": "0" * 16}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")[1]),
+    "revoked": (second_status_token, _revoked_reply),
+    "never issued": ("N" * 43, _odd_token_answers["never issued"][1]),
+    "4096 characters": ("L" * 4096,
+                        _odd_token_answers["4096 characters"][1]),
+}
+check("-- and no 401 repeats the token it refused",
+      all(bool(presented_token) and isinstance(reply, dict)
+          and bool(reply.get("error"))
+          and presented_token not in json.dumps(reply)
+          for presented_token, reply
+          in _refusals_with_their_token.values()),
+      {name: _shown_without(presented_token, reply)
+       for name, (presented_token, reply)
+       in _refusals_with_their_token.items()})
+
+_restarted_tokens = status_tokens.StatusTokens(status_tokens_path,
+                                               clock=pairing_clock)
+_restarted_list = _restarted_tokens.list_tokens()
+_running_list = listed_status_tokens()
+check("after a restart the same tokens are issued, last use not yet "
+      "known; the live one opens and the revoked one does not",
+      bool(_restarted_list)
+      and [(entry["token_id"], entry["token_name"], entry["created_at"])
+           for entry in _restarted_list]
+      == [(entry["token_id"], entry["token_name"], entry["created_at"])
+          for entry in _running_list]
+      and all(entry["last_used_at"] is None for entry in _restarted_list)
+      and _restarted_tokens.token_id_for(companion_status_token)
+      == companion_token_id
+      and _restarted_tokens.token_id_for(second_status_token) is None,
+      (_restarted_list, _running_list))
+
+# A damaged file locks a companion out; it must never let one in.
+_damaged_path = os.path.join(temp_dir, "status_tokens.damaged.json")
+with open(_damaged_path, "w", encoding="utf-8") as _damaged_file:
+    _damaged_file.write("not json")
+_captured_console = io.StringIO()
+with contextlib.redirect_stdout(_captured_console):
+    _damaged_tokens = status_tokens.StatusTokens(_damaged_path)
+_unreadable_note = _captured_console.getvalue()
+_damaged_lets_nothing_in = (
+    _damaged_tokens.token_id_for(companion_status_token) is None
+    and _damaged_tokens.list_tokens() == [])
+_good_record = (json.loads(read_saved_status_tokens() or "{}")
+                .get("status_tokens") or [{}])[0]
+_mixed_path = os.path.join(temp_dir, "status_tokens.mixed.json")
+with open(_mixed_path, "w", encoding="utf-8") as _mixed_file:
+    json.dump({"status_tokens": [
+        _good_record,
+        dict(_good_record, token_id="short", token_sha256="abc123")]},
+        _mixed_file)
+_mixed_tokens = status_tokens.StatusTokens(_mixed_path)
+_damaged_tokens.issue("replacement")
+_replaced_tokens = status_tokens.StatusTokens(_damaged_path)
+check("a status-token file that cannot be read lets no token in and says "
+      "so without its folder's path; a damaged entry is skipped beside a "
+      "good one; and issuing a token replaces the damaged file",
+      _damaged_lets_nothing_in
+      and "status_tokens.damaged.json could not be read" in _unreadable_note
+      and temp_dir not in _unreadable_note
+      and [entry["token_id"] for entry in _mixed_tokens.list_tokens()]
+      == [companion_token_id]
+      and _mixed_tokens.token_id_for(companion_status_token)
+      == companion_token_id
+      and [entry["token_name"] for entry in _replaced_tokens.list_tokens()]
+      == ["replacement"],
+      (_unreadable_note, _mixed_tokens.list_tokens(),
+       _replaced_tokens.list_tokens()))
+
+# build_http_server fills in the one handler class every server in this
+# process shares, so the status tokens it made are read back at once and
+# the running agent's own put back before anything else is asked.
+_files_before_memory_only = sorted(os.listdir(temp_dir))
+_memory_only_server = api.build_http_server(
+    dict(agent_config, agent=dict(agent_config["agent"], port=0)),
+    monitor, photo_store, paired_devices)
+_memory_only_tokens = api._ApiRequestHandler.issued_status_tokens
+api._ApiRequestHandler.issued_status_tokens = issued_status_tokens
+_memory_only_server.server_close()
+_memory_only_issued = _memory_only_tokens.issue("kept in memory")
+check("an agent built without a status-token file keeps its tokens in "
+      "memory only, so a test can never write into a real agent's folder",
+      _memory_only_tokens is not issued_status_tokens
+      and _memory_only_tokens.path is None
+      and bool(_memory_only_issued.get("status_token"))
+      and sorted(os.listdir(temp_dir)) == _files_before_memory_only,
+      (_memory_only_tokens.path, sorted(os.listdir(temp_dir))))
+
+# The last word: whatever else changes in api.py, the status token can
+# reach nothing that writes. Read from the code first (the allowlist,
+# the route tables and the three handlers' own source), then shown by
+# reading the three routes with every SDK function, every save and the
+# photo library's writes made into recorders.
+_ALLOWED_STATUS_REACH = {
+    "self.monitor", "self.monitor.snapshot_dict",
+    "self.monitor.active_alerts", "self.monitor.all_alerts",
+    "self._send_json", "self._query_value"}
+_status_handler_names = sorted(
+    _GET_ROUTE_HANDLERS.get(path, "")
+    for _method, path in api._STATUS_TOKEN_ROUTES)
+_status_handler_reach = {
+    handler_name: _what_a_method_reaches(
+        getattr(api._ApiRequestHandler, handler_name))
+    for handler_name in _status_handler_names
+    if hasattr(api._ApiRequestHandler, handler_name)}
+_status_routes_read_only = (
+    {method for method, _path in api._STATUS_TOKEN_ROUTES} == {"GET"}
+    and _status_handler_names
+    == ["_serve_alerts", "_serve_capacity", "_serve_health"]
+    and not any(path in _POST_ROUTE_HANDLERS
+                for _method, path in api._STATUS_TOKEN_ROUTES)
+    and not api._STATUS_TOKEN_ROUTES & api._DEVICE_TOKEN_ROUTES
+    and all(self_attributes <= _ALLOWED_STATUS_REACH and not api_globals
+            for self_attributes, api_globals
+            in _status_handler_reach.values()))
+_guarded_functions = (_FUNCTIONS_THAT_REACH_OUT + _FUNCTIONS_THAT_POLL
+                      + _FUNCTIONS_THAT_SAVE)
+_device_calls_before_guard = len(_device_calls)
+_trip_wire_originals = _set_trip_wires(_guarded_functions)
+try:
+    _guarded_statuses = [
+        status_or_error(status_call, path, companion_status_token)[0]
+        for path in ("/api/capacity", "/api/health", "/api/alerts",
+                     "/api/alerts?all=1")]
+finally:
+    _remove_trip_wires(_guarded_functions, _trip_wire_originals)
+check("guard: a status token reaches nothing that writes -- its routes are "
+      "GETs served by three handlers that read the monitor and answer, "
+      "and reading them calls no device, no network and no save",
+      _status_routes_read_only and _guarded_statuses == [200] * 4
+      and len(_device_calls) == _device_calls_before_guard,
+      (_status_handler_names, _status_handler_reach, _guarded_statuses,
+       _device_calls[_device_calls_before_guard:]))
 
 
 print("\n== web dashboard ==")

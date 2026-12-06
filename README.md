@@ -307,7 +307,7 @@ or pull-request process: an issue, or a private report, is the way in.
 | [`agent/`](agent/) | The background service: it watches the Drobo and serves the dashboard | [`agent/README.md`](agent/README.md) |
 | [`sdk/`](sdk/) | The library that speaks the Drobo's own protocol, reverse-engineered: discovery, status, health, shares. The agent uses it | [`sdk/README.md`](sdk/README.md) |
 | [`windows/`](windows/) | The Windows app, its tests, and the installer build | [`windows/README.md`](windows/README.md); testers: [`windows/installer/TESTING.md`](windows/installer/TESTING.md) |
-| [`ios/`](ios/) | The iPhone app plan (nothing built yet) | [`ios/README.md`](ios/README.md) |
+| [`ios/`](ios/) | The history of the iPhone app plan; the app moved to a separate project (2026-12-06) | [`ios/README.md`](ios/README.md) |
 | [`docs/`](docs/) | The project's documents, grouped by who they are for | [`docs/README.md`](docs/README.md) |
 | [`tools/`](tools/) | Packet-capture and firmware-analysis tooling used to map the protocol, plus the scripts the double-click `.bat` files run | [`tools/README.md`](tools/README.md), which marks the ones that contact a real Drobo |
 | [`scripts/`](scripts/) | The privacy guard that checks every commit, once `sh scripts/install-hooks.sh` has been run in that copy. Never move or rename anything in it | [`scripts/README.md`](scripts/README.md) |
@@ -352,7 +352,6 @@ Three pieces. Only one of them knows anything about Drobo internals.
       |
       +--- Windows app     native, WPF / .NET 10
       +--- web dashboard   any browser, including your phone
-      +--- iPhone app      photo + video backup
 ```
 
 | Piece | What it is | Status |
@@ -360,7 +359,7 @@ Three pieces. Only one of them knows anything about Drobo internals.
 | **[Drobo Agent](agent/)** | Always-on Python service. Finds the Drobo, polls it, keeps history, raises alerts, receives photo uploads, serves everything as JSON. Standard library only — no dependencies to rot. | **Working against a real Drobo 5N** |
 | **[Windows app](windows/)** | WPF / .NET 10. Device picker, Status, Alerts, Shares, Settings, Tools. | **Working** |
 | **Web dashboard** | Served by the agent. Live-updating, works on a phone. | **Working** |
-| **[iPhone app](ios/)** | SwiftUI. Automatic photo and video backup. | Not started — **needs a Mac to build.** Agent side is done. |
+| **[iPhone app](ios/)** | Automatic photo and video backup. | Moved to a separate project, Drobo Pic REBORN, the maintainer's photo project, private for now (2026-12-06). This repository gives it a read-only status token ([`docs/companion-services.md`](docs/companion-services.md)). |
 
 Keeping Drobo knowledge in one place means the apps never need to understand the
 protocol, adding an app doesn't mean reimplementing anything, and the agent can
