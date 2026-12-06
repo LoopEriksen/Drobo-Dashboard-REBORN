@@ -186,10 +186,11 @@ Everything except `/api/ping` and `/api/pair/claim` needs the `X-Agent-Token`
 header. `/api/events` also accepts `?token=` because browsers can't set headers
 on an EventSource. A paired phone never gets that token: it sends its own, as
 the `X-Device-Token` header, which opens the seven photo-upload routes marked
-*phone* below and is refused (401) everywhere else. A companion service sends
-a status token of its own, as the `X-Status-Token` header, which opens the
-three routes marked *status* below, read-only, and is refused (401) everywhere
-else and in the URL; see
+*phone* below and nothing else (every other route that asks for a token answers
+it 401). A companion service sends a status token of its own, as the
+`X-Status-Token` header, which opens the three routes marked *status* below,
+read-only, and nothing else; it is answered 401 on every other route that asks
+for a token, and never accepted in the URL; see
 [`../docs/companion-services.md`](../docs/companion-services.md).
 
 The routes most people touch. The complete list — over fifty today, including
