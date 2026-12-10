@@ -1873,6 +1873,96 @@ read a fixed sentence per alert instead of the `unreachable` message's own
 text, and whether the first use of each token after a start should leave a
 console line. Neither was built.
 
+## A door only a companion can use (2026-12-10)
+
+**12-10.** A companion may run on another machine, or in a container that
+cannot reach this PC's `127.0.0.1`, and the only way one could reach the
+status token's three routes was the one the companion page then gave: set
+`agent.bind` to `0.0.0.0` and open a firewall rule. That put the whole
+agent on the network, the admin token's routes and every write included,
+for the sake of three reads. The maintainer asked for the function "as
+safe as possible" and approved whatever that took.
+
+**A separate listener, not a wider bind.** The agent gained a second
+port, 7421, off by default, that serves those three reads to a status
+token and nothing else; `agent.bind` stays `127.0.0.1`, so the admin
+token, the writes, the dashboard and the event stream never leave the
+PC. Its own rules are narrower than the main port's: one private IPv4
+address to bind, an allow-list of the companion's own addresses without
+which it does not start, a connection from anyone else closed before a
+byte of HTTP, the admin and phone tokens refused even beside a good
+status token, no token in a URL, GET only, three paths only. Its address
+rules refuse 100.64.0.0/10 and all of IPv6 as well as public addresses,
+because Tailscale gives a phone away from home an address in the first
+and its own IPv6 range sits inside the one that looks private; allowing
+either could let something from away in. `/api/ping` is not served
+there: with no token needed it would tell any allowed caller that an
+agent runs, its version and how long it has been running, and a status
+read with the token checks reachability better. When the listener cannot start, the
+agent runs on without it and says why in its console and in
+`GET /api/status-tokens`, so a companion that cannot connect can be
+diagnosed from the Windows app.
+
+**Relayed requests refused, on both ports.** A tunnel client or reverse
+proxy on the same PC connects from `127.0.0.1`, so a tunnel set up by
+mistake would make the whole internet look local. The headers such a
+relay adds are the one sign left, so a request carrying one is refused
+before any route runs. The `Host` header was considered and left
+unchecked: legitimate clients use many names for this PC, Docker
+Desktop's `host.docker.internal` among them, and a tunnel can rewrite it.
+
+**Fixed sentences.** The 12-06 review had left open whether a status
+token should read the owner's alert text, which can carry the Drobo's
+serial, addresses and MAC addresses. It now reads one fixed sentence per
+alert kind, with a bay number taken from the key, never from the text,
+and a test fails if the monitor gains a key with no sentence. The
+Windows app gained the card that issues, lists and revokes the tokens,
+with the token shown once and put away on Lock, a change of Drobo, a
+reload and when the window is hidden to the tray.
+
+Five review rounds found real holes. In the first two, a relayed request
+was refused with its connection left open, so a second request hidden in
+its body was read next and reached its route; every relayed refusal now
+closes the connection. A header line Python's parser could not read
+ended its reading there, so a relay's header after it went unseen; such
+a request is now a 400, and a `multipart/*` or `message/*` one, under
+which a header can hide the same way, a 415. And the access-log pattern
+added to scrub a %-escaped token name backtracked quadratically: one
+60,000-character query held the agent, the listener and the monitor for
+about 27 seconds, with no token needed. It was made linear, with a check
+that times it.
+
+The third found that a console that could not be written to ended the
+listener's accept loop at the first stranger's connection: the port
+stayed bound, `GET /api/status-tokens` still said `"listening": true`,
+and no companion was answered again. A line the listener cannot print is
+now dropped. It also found that the main port printed a request line's
+terminal escape sequences raw; both ports now print through one function
+that escapes them. The fourth found that the listener's console scrub
+stopped at the first double quote, space or tab in a request target, so
+a token after one was printed whole; the request line was then cut at
+its query by position, with no pattern, and only its HTTP version kept
+after the cut. It also found the records saying the relayed-request refusal
+had been tested on every route, when six routes had been sent a relayed
+request; a check now sends one to every route in the agent's own route
+tables. The fifth found that cut still printed a token anywhere but
+after a `?`, `#`, `;` or `%`: after `&` typed for `?`, as a path
+segment, or as a word of its own before the HTTP version. The console
+now prints a request line only in words it already knows, a standard
+method, one of the three paths and the HTTP version, and `<redacted>`
+for everything else. It also found the page on relayed requests saying
+the tests send none of the relay headers, when they send every one, to
+check the refusal.
+
+Not done: no TLS, so a token crosses the home network in plain HTTP; no
+console line for a token's first use after a start; an existing
+`config.json` does not gain the `status_listener` block by itself. And
+none of it has met the real world: everything above is proven by the
+agent's own tests on this PC's loopback addresses, and the listener has
+never run on a real home network, behind Windows Firewall or under Docker
+Desktop, and no companion has used it yet. The card has not yet been
+seen on a Windows screen.
+
 ## The principles that emerged
 
 None of these were written down first. Each was learned.

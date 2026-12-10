@@ -31,7 +31,7 @@ this way is [`../docs/development-history.md`](../docs/development-history.md).
 | `config.mock.json` | Appears after the first run of `START WITH SIMULATED DROBO (testing).bat`: the simulated Drobo's settings and its own access token. Git ignores it |
 | `paired_devices.json` | Appears beside `config.json` once a phone is paired: each phone's name and the SHA-256 of its photo-upload token, never the token itself. The simulator's phones are in `paired_devices.mock.json`, beside `config.mock.json`. Git ignores both |
 | `status_tokens.json` | Appears beside `config.json` once a status token is issued for a companion service: each token's name and SHA-256, never the token. The simulator's are in `status_tokens.mock.json`. Git ignores both |
-| `drobo_agent/` | The agent's code, one file per job: `api.py` (the web API; its opening comment lists every route), `webui.py` (the web dashboard page), `monitor.py` (polls the Drobo, keeps history, decides alerts), `drivers.py` (the real Drobo driver and the simulator), `notify.py` (sends alerts: console, ntfy, email), `photos.py` (receives phone photo backups), `backup.py` (copies the Drobo to an external drive), `updates.py` (the update check, off by default), `config.py` (reads `config.json` and makes the token), `selection.py` (who `POST /api/drobo/select` may point the agent at), `pairing.py` (the one-time pairing codes and each paired phone's photo-only token), `status_tokens.py` (the read-only status tokens companion services read the Drobo's health with), `qr.py` (the pairing QR code), `tester_notes.py` (the sentences that tell a tester which writes are not yet proven on a real Drobo, shared by the page and the API's replies), `models.py` (the data shapes the agent adds), `__init__.py` (makes the agent use the `sdk/` beside it). It speaks the Drobo's protocol only through the library in [`../sdk/`](../sdk/), `drobo_nasd`; photo and drive backups use the Drobo's shares like any other network folder |
+| `drobo_agent/` | The agent's code, one file per job: `api.py` (the web API; its opening comment lists every route), `webui.py` (the web dashboard page), `monitor.py` (polls the Drobo, keeps history, decides alerts), `drivers.py` (the real Drobo driver and the simulator), `notify.py` (sends alerts: console, ntfy, email), `photos.py` (receives phone photo backups), `backup.py` (copies the Drobo to an external drive), `updates.py` (the update check, off by default), `config.py` (reads `config.json` and makes the token), `selection.py` (who `POST /api/drobo/select` may point the agent at), `pairing.py` (the one-time pairing codes and each paired phone's photo-only token), `status_tokens.py` (the read-only status tokens companion services read the Drobo's health with), `status_listener.py` (the separate status-only port a companion on another machine reads from, off by default), `status_alerts.py` (the fixed sentence a status token reads for each alert), `relayed_requests.py` (spots a request a proxy or tunnel relayed, so both ports refuse it), `qr.py` (the pairing QR code), `tester_notes.py` (the sentences that tell a tester which writes are not yet proven on a real Drobo, shared by the page and the API's replies), `models.py` (the data shapes the agent adds), `__init__.py` (makes the agent use the `sdk/` beside it). It speaks the Drobo's protocol only through the library in [`../sdk/`](../sdk/), `drobo_nasd`; photo and drive backups use the Drobo's shares like any other network folder |
 | `tests/` | Ten test suites that need no hardware. Only in the source repository, not in an installed copy |
 
 ---
@@ -104,20 +104,31 @@ py tests/test_agent.py
 
 Starts a real agent on port 7431 of this PC (a fixed port, so run one copy
 of the tests at a time), exercises every endpoint, checks the answers, and
-stops the agent again. Then, on port 7432, it starts the real Drobo driver
-with discovery made to find nothing, and checks the agent still serves and
-raises the "cannot reach" alert while its search of this PC's own networks
-runs, and that `--once` says why it took no reading or waits for that
-search and reads the Drobo it found, and that the picker's
+stops the agent again. Right after its status-token checks it refuses
+requests a proxy or tunnel relayed on every route in the agent's route
+tables, the open routes and a path with no route, by every method the agent
+has a handler for, closing the connection so that a request hidden in a
+refused one's body is never read, and refuses header blocks that hide a
+header and request targets that are no URL. Then, on port 7432, it starts
+the real Drobo driver with discovery made to find nothing, and checks the
+agent still serves and raises the "cannot reach" alert while its search of
+this PC's own networks runs, and that `--once` says why it took no reading
+or waits for that search and reads the Drobo it found, and that the picker's
 `/api/discover` runs that search and lists what it found, and that
-`POST /api/drobo/select` watches the Drobo picked and
-refuses the rest, and that a change made against the Drobo watched before
-a switch is refused with nothing sent. Last, it starts a second agent on a
-port a simulated agent already holds, and on one a bare socket holds, and
-checks the sentence each closes with; no Drobo is contacted, and the
-search of this PC's networks is replaced by a stand-in, so no network is
-either. 458 checks as of 2026-12-06 (the number grows with
-the API; to count it yourself in PowerShell:
+`POST /api/drobo/select` watches the Drobo picked and refuses the rest, and
+that a change made against the Drobo watched before a switch is refused with
+nothing sent. Then it starts a second agent on a port a simulated agent
+already holds, and on one a bare socket holds, and checks the sentence each
+closes with; no Drobo is contacted, and the search of this PC's networks is
+replaced by a stand-in, so no network is either. Last, it runs the status
+listener on loopback addresses: off by default, three reads to a status
+token and nothing else, a client not listed refused before any HTTP, a
+refused setting or a port in use reported in the state
+`GET /api/status-tokens` gives, a status read answered while the main port
+logs a 60,000-character query, a token in a request line kept off its
+console wherever it sits, and the listener serving on when its console
+note about a refused client cannot be printed. 530 checks as of 2026-12-10
+(the number grows with the API; to count it yourself in PowerShell:
 `(py tests\test_agent.py | Select-String -SimpleMatch "  PASS ").Count`, or in
 Git Bash: `py tests/test_agent.py | grep -c "  PASS "`), no hardware needed.
 Run it after any change.
@@ -191,7 +202,13 @@ it 401). A companion service sends a status token of its own, as the
 `X-Status-Token` header, which opens the three routes marked *status* below,
 read-only, and nothing else; it is answered 401 on every other route that asks
 for a token, and never accepted in the URL; see
-[`../docs/companion-services.md`](../docs/companion-services.md).
+[`../docs/companion-services.md`](../docs/companion-services.md). A status
+token reads each alert's `message` as a fixed sentence chosen by its key, so
+no drive model, path or address reaches a companion. A GET, POST, HEAD,
+PUT, PATCH, DELETE or OPTIONS that carries a header a proxy or tunnel adds
+(`Via`, `Forwarded`, `X-Forwarded-*` and the others listed there) is
+answered 403 before any route, token or not; any other method is a 501
+from Python's HTTP server, with no route run.
 
 The routes most people touch. The complete list — over fifty today, including
 the config writes, share create/delete, DroboApps, the event log and
@@ -225,7 +242,7 @@ is kept current; `../docs/capabilities.md` maps each to its status.
 | GET | `/api/photos/devices` | The paired phones: id, name, when paired and last used. Never a token |
 | POST | `/api/photos/devices/revoke` | `{"device_id"}`: unpair one phone; its token stops working at once |
 | POST | `/api/status-tokens` | `{"token_name"}` → `{"token_id", "token_name", "created_at", "status_token"}`: a read-only token for a companion service, shown this once. At most eight |
-| GET | `/api/status-tokens` | The status tokens issued: id, name, when issued and last used since the agent started. Never a token |
+| GET | `/api/status-tokens` | The status tokens issued: id, name, when issued and last used since the agent started, and the status listener's state. Never a token |
 | POST | `/api/status-tokens/revoke` | `{"token_id"}`: the token stops working at once |
 | POST | `/api/mock/<action>/<bay>` | Fault injection, mock driver only |
 
@@ -300,8 +317,11 @@ the ntfy app.
 ## Security
 
 - **Binds to `127.0.0.1` by default** — this PC only. Change `agent.bind` to
-  `0.0.0.0` when another machine (a phone, a companion service) must reach it,
-  and only ever on your own LAN.
+  `0.0.0.0` only when a phone on your own LAN must reach it. A companion
+  service on another machine does not need that: switch on the status
+  listener instead, which serves its three reads and nothing else to the
+  addresses you list (see
+  [`../docs/companion-services.md`](../docs/companion-services.md#the-status-listener)).
 - **Never port-forward this.** For access away from home, put Tailscale on the
   machine running the agent.
 - The token is a shared secret in plain HTTP. That's fine on a home LAN;
@@ -316,5 +336,15 @@ the ntfy app.
   internet for a companion's sake, through a port forward, a reverse proxy or
   a tunnel that publishes it, even when the companion itself is reachable
   from away.
+- **A relayed request is refused (403) on both ports**, whatever its
+  method (one neither port has a handler for is a 501 with no route run),
+  and its connection closed, so nothing hidden in its body is read as a
+  request of its own; a request with a header line that cannot be read as
+  one is refused (400) the same way, and so is a `multipart/*` or
+  `message/*` one (415), under which Python could hide such a header.
+  That catches a proxy or tunnel that labels what it relays, the usual
+  ones; one set up to strip those headers, or a port forward, looks like a
+  direct connection and is not caught, so this is a guard against
+  mistakes, not a reason to try.
 - `config.json` contains the access token and, if you set up email alerts,
   your email server's password. It's in `.gitignore` — keep it that way.

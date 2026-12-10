@@ -16,6 +16,7 @@ switching the driver over to the real Drobo 5N.
 import ast
 import atexit
 import contextlib
+import errno
 import hashlib
 import html
 import http.client
@@ -41,6 +42,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from drobo_agent import api, config, drivers, notify, pairing, qr  # noqa: E402
 from drobo_agent import photos, status_tokens, tester_notes  # noqa: E402
+from drobo_agent import (  # noqa: E402
+    relayed_requests, status_alerts, status_listener)
 from drobo_agent.models import (  # noqa: E402
     Capacity, DeviceInfo, DriveSlot, PackHealth, SEVERITY_CRITICAL, Snapshot)
 from drobo_agent.monitor import Monitor, _PACK_STATUS_BASELINE  # noqa: E402
@@ -1226,7 +1229,7 @@ check("-- but the fifth wrong code withdraws it",
 _named_code = call("/api/pair")[1].get("pairing_code") or ""
 _name_refusals = [claim_pairing_code(_named_code, refused_name)[0]
                   for refused_name in ("x" * 65, "two\nlines",
-                                       "‮enohp", "   ", None)]
+                                       "\u202eenohp", "   ", None)]
 status, reply = claim_pairing_code(_named_code, "K" * 64)
 check("a phone's name must be printable and 64 characters at most, and a "
       "refused name leaves the code claimable",
@@ -1441,6 +1444,51 @@ def _without_last_seen(alerts):
     """The alerts without last_seen, which moves on every poll."""
     return [{field: value for field, value in alert.items()
              if field != "last_seen"} for alert in alerts]
+
+
+def _without_last_seen_or_message(alerts):
+    """The alerts without last_seen, and without the message, which a
+    status token reads as a fixed sentence."""
+    return [{field: value for field, value in alert.items()
+             if field not in ("last_seen", "message")} for alert in alerts]
+
+
+def _leaf_values(answer):
+    """Every value in a JSON answer that is not itself a dict or a
+    list."""
+    if isinstance(answer, dict):
+        return [leaf for value in answer.values()
+                for leaf in _leaf_values(value)]
+    if isinstance(answer, list):
+        return [leaf for value in answer for leaf in _leaf_values(value)]
+    return [answer]
+
+
+def _carries_no_text(answer):
+    """True when every leaf of a non-empty answer is a number, a
+    boolean or null: nothing that could name a serial, a person or an
+    address."""
+    leaves = _leaf_values(answer)
+    return bool(leaves) and all(
+        isinstance(leaf, (int, float, bool, type(None)))
+        and not isinstance(leaf, str) for leaf in leaves)
+
+
+def _imported_modules(module):
+    """
+    Every module `module`'s source imports, read with ast: "x" for
+    `import x` and `from x import ...`, ".y" for `from . import y`.
+    """
+    module_tree = ast.parse(_read_text(inspect.getsourcefile(module)))
+    imported = set()
+    for node in ast.walk(module_tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            imported.update("." + alias.name for alias in node.names)
+    return imported
 
 
 def _raw_get(request_target, header_bytes):
@@ -1762,7 +1810,7 @@ check("-- and the list shows each token's id, name, issue and last use, "
 _saved_before_refusals = read_saved_status_tokens()
 _name_refusals = [post_json("/api/status-tokens", {})[0]] + [
     issue_status_token(refused_name)[0]
-    for refused_name in (7, "   ", "two\nlines", "‮enohp", "x" * 65)]
+    for refused_name in (7, "   ", "two\nlines", "\u202eenohp", "x" * 65)]
 _saved_after_refusals = read_saved_status_tokens()
 status, _second_issued = issue_status_token("K" * 64)
 second_status_token = _second_issued.get("status_token") or ""
@@ -1885,16 +1933,57 @@ _admin_health = call("/api/health")[1]
 _companion_alerts = status_call("/api/alerts",
                                 companion_status_token)[1].get("alerts", [])
 _admin_alerts = call("/api/alerts")[1].get("alerts", [])
-check("-- and is answered exactly as the admin token is (the simulated "
-      "capacity creeps, so its keys are compared)",
+check("-- and is answered as the admin token is, alerts' messages aside "
+      "(the simulated capacity creeps, so its keys are compared)",
       bool(_admin_capacity)
       and sorted(_companion_capacity) == sorted(_admin_capacity)
       and _companion_health == _admin_health
-      and _without_last_seen(_companion_alerts)
-      == _without_last_seen(_admin_alerts)
+      and _without_last_seen_or_message(_companion_alerts)
+      == _without_last_seen_or_message(_admin_alerts)
       and any(alert.get("key") == "drive-failed-3"
               for alert in _admin_alerts),
       (sorted(_companion_capacity), _companion_health, _companion_alerts))
+check("-- and each alert message it reads is that alert's fixed sentence",
+      bool(_companion_alerts)
+      and all(alert.get("message")
+              == status_alerts.fixed_sentence_for(alert.get("key"))
+              for alert in _companion_alerts),
+      _companion_alerts)
+
+# The owner's text names the failed drive's model; a companion's never
+# does, active or in the history, while the admin's keeps it.
+_failed_drive_model = next(
+    (drive.get("model") for drive in call("/api/drives")[1].get("drives", [])
+     if drive.get("bay") == 3), "") or ""
+_alert_texts_by_query = {}
+for _alerts_query in ("", "?all=1"):
+    _companion_answer = status_call("/api/alerts" + _alerts_query,
+                                    companion_status_token)[1]
+    _admin_answer = call("/api/alerts" + _alerts_query)[1]
+    _alert_texts_by_query[_alerts_query] = (
+        {alert.get("key"): alert.get("message")
+         for alert in _companion_answer.get("alerts", [])},
+        {alert.get("key"): alert.get("message")
+         for alert in _admin_answer.get("alerts", [])},
+        json.dumps(_companion_answer))
+check("a status token reads a failed drive's alert as its fixed sentence, "
+      "never the drive's model, active and with ?all=1; the admin token "
+      "still reads the model",
+      bool(_failed_drive_model)
+      and all(companion_messages.get("drive-failed-3")
+              == "The drive in bay 3 has failed. Replace it as soon as "
+                 "possible."
+              and _failed_drive_model in admin_messages.get(
+                  "drive-failed-3", "")
+              and _failed_drive_model not in companion_text
+              for companion_messages, admin_messages, companion_text
+              in _alert_texts_by_query.values()),
+      (_failed_drive_model, _alert_texts_by_query))
+check("/api/capacity and /api/health carry no text for a status token: "
+      "every value is a number, a boolean or null",
+      _carries_no_text(_companion_capacity)
+      and _carries_no_text(_companion_health),
+      (_companion_capacity, _companion_health))
 
 # The companion doc is checked against real answers while the drive is
 # still failed, so every alert field it names has an alert to be in.
@@ -1931,6 +2020,52 @@ check("-- and the raw pack status codes it names for pack-status-<field> "
       "are exactly the ones monitor.py compares",
       _documented_pack_fields == set(_PACK_STATUS_BASELINE),
       sorted(_documented_pack_fields ^ set(_PACK_STATUS_BASELINE)))
+
+# A status token reads a fixed sentence per alert key, so every key
+# monitor.py can raise needs one: a key added there with none here
+# fails this, rather than reaching a companion as the fallback.
+_fixed_sentence_keys = {_alert_key_pattern(alert_key) for alert_key
+                        in status_alerts.FIXED_ALERT_SENTENCES}
+check("every alert key monitor.py can raise has a fixed sentence for a "
+      "status token, and every fixed sentence is for a key it can raise",
+      bool(_raised_alert_keys) and _fixed_sentence_keys == _raised_alert_keys,
+      sorted(_fixed_sentence_keys ^ _raised_alert_keys))
+_filled_sentences = {
+    key_pattern.replace("<bay>", "3").replace("<field>", "dnas_status"):
+    sentence.replace("<bay>", "3")
+    for key_pattern, sentence in status_alerts.FIXED_ALERT_SENTENCES.items()}
+_unknown_key_sentences = {
+    alert_key: status_alerts.fixed_sentence_for(alert_key)
+    for alert_key in ("drive-failed-x", "drive-failed-123",
+                      "pack-status-DNAS", "brand-new", "", None)}
+check("-- each key gives its own sentence, bay filled in from the key; a "
+      "key no pattern matches whole gives the fallback, never a sentence "
+      "built from it",
+      all(status_alerts.fixed_sentence_for(alert_key) == sentence
+          and "<" not in sentence
+          and sentence != status_alerts.UNDESCRIBED_ALERT_SENTENCE
+          for alert_key, sentence in _filled_sentences.items())
+      and set(_unknown_key_sentences.values())
+      == {status_alerts.UNDESCRIBED_ALERT_SENTENCE},
+      ({key: status_alerts.fixed_sentence_for(key)
+        for key in _filled_sentences}, _unknown_key_sentences))
+check("-- and status_alerts.py imports nothing but re",
+      _imported_modules(status_alerts) == {"__future__", "re"},
+      _imported_modules(status_alerts))
+# The page writes <bay> in a sentence as code, `<bay>`, so that a
+# Markdown renderer does not take it for an HTML tag and drop it.
+_documented_sentences = {
+    alert_key: sentence.replace("`", "")
+    for alert_key, sentence in re.findall(
+        r"^\| `([^`]+)` \| (.+?) \|$",
+        documented_sections(_companion_doc).get(
+            "### What a status token reads as the message", ""),
+        flags=re.M)}
+check("docs/companion-services.md lists every fixed sentence word for word, "
+      "and no other",
+      _documented_sentences == status_alerts.FIXED_ALERT_SENTENCES,
+      sorted(set(_documented_sentences.items())
+             ^ set(status_alerts.FIXED_ALERT_SENTENCES.items())))
 call("/api/mock/reset", data=b"", method="POST")
 
 _last_used_before = listed_status_token(companion_token_id).get(
@@ -2252,7 +2387,11 @@ check("an agent built without a status-token file keeps its tokens in "
 _ALLOWED_STATUS_REACH = {
     "self.monitor", "self.monitor.snapshot_dict",
     "self.monitor.active_alerts", "self.monitor.all_alerts",
-    "self._send_json", "self._query_value"}
+    "self._send_json", "self._query_value",
+    "self.answered_for_status_token"}
+#: The api globals each status handler may use: the alerts' fixed
+#: sentences only, and only in the alerts' handler.
+_ALLOWED_STATUS_GLOBALS = {"_serve_alerts": {"status_alerts"}}
 _status_handler_names = sorted(
     _GET_ROUTE_HANDLERS.get(path, "")
     for _method, path in api._STATUS_TOKEN_ROUTES)
@@ -2268,9 +2407,11 @@ _status_routes_read_only = (
     and not any(path in _POST_ROUTE_HANDLERS
                 for _method, path in api._STATUS_TOKEN_ROUTES)
     and not api._STATUS_TOKEN_ROUTES & api._DEVICE_TOKEN_ROUTES
-    and all(self_attributes <= _ALLOWED_STATUS_REACH and not api_globals
-            for self_attributes, api_globals
-            in _status_handler_reach.values()))
+    and all(self_attributes <= _ALLOWED_STATUS_REACH
+            and api_globals <= _ALLOWED_STATUS_GLOBALS.get(handler_name,
+                                                           set())
+            for handler_name, (self_attributes, api_globals)
+            in _status_handler_reach.items()))
 _guarded_functions = (_FUNCTIONS_THAT_REACH_OUT + _FUNCTIONS_THAT_POLL
                       + _FUNCTIONS_THAT_SAVE)
 _device_calls_before_guard = len(_device_calls)
@@ -2289,6 +2430,476 @@ check("guard: a status token reaches nothing that writes -- its routes are "
       and len(_device_calls) == _device_calls_before_guard,
       (_status_handler_names, _status_handler_reach, _guarded_statuses,
        _device_calls[_device_calls_before_guard:]))
+
+
+print("\n== a request through a proxy or tunnel is refused, before any "
+      "route ==")
+# A tunnel client or reverse proxy on this PC connects from 127.0.0.1,
+# so a request it relayed from anywhere looks local. The headers it adds
+# are the one sign left, and a request carrying any of them is refused
+# (403) before any route runs, the open ones included.
+
+#: One header of every kind relayed_requests.py refuses, with a value
+#: such a relay would send: each exact name, and one member of each
+#: prefix family.
+_RELAYED_HEADERS_SENT = dict(
+    {header_label: "192.0.2.60"
+     for header_label in relayed_requests.RELAYED_HEADER_LABELS.values()},
+    **{"X-Forwarded-For": "192.0.2.60", "CF-Connecting-IP": "192.0.2.60",
+       "Tailscale-User-Login": "a-tailnet-user",
+       "X-ARR-LOG-ID": "0"})
+
+
+def _expected_relayed_label(header_name):
+    """The label a refusal of `header_name` must give."""
+    lower_name = header_name.lower()
+    if lower_name in relayed_requests.RELAYED_HEADER_LABELS:
+        return relayed_requests.RELAYED_HEADER_LABELS[lower_name]
+    return next(label for prefix, label
+                in relayed_requests.RELAYED_HEADER_PREFIX_LABELS.items()
+                if lower_name.startswith(prefix))
+
+
+def _is_relayed_refusal(status, reply, header_label):
+    """True for the 403 that names `header_label` and says why."""
+    return (status == 403 and isinstance(reply, dict)
+            and reply.get("reason") == "relayed_request"
+            and f"the {header_label} header" in reply.get("error", "")
+            and "never be published through a proxy or tunnel"
+            in reply.get("error", ""))
+
+
+_relayed_console = io.StringIO()
+_relayed_requests_sent = 0
+with (contextlib.redirect_stdout(_relayed_console),
+      contextlib.redirect_stderr(_relayed_console)):
+    _relayed_ping_answers = {
+        header_name: status_or_error(call, "/api/ping",
+                                     headers={header_name: header_value})
+        for header_name, header_value in _RELAYED_HEADERS_SENT.items()}
+    _relayed_route_answers = {
+        "GET /": status_or_error(call, "/",
+                                 headers={"X-Forwarded-For": "192.0.2.60"}),
+        "GET /api/status, admin token": status_or_error(
+            call, "/api/status", headers={"X-Forwarded-For": "192.0.2.60"}),
+        "GET /api/capacity, status token": status_or_error(
+            status_call, "/api/capacity", companion_status_token,
+            headers={"X-Forwarded-For": "192.0.2.60"}),
+    }
+    _empty_via_answer = raw_answer(b"/api/ping", b"Via:\r\n")
+    _odd_prefix_answer = status_or_error(
+        call, "/api/ping", headers={"X-Forwarded-Zz": "1"})
+    _relayed_requests_sent = (len(_relayed_ping_answers)
+                              + len(_relayed_route_answers) + 2)
+check("every header a relay adds is refused (403, \"reason\": "
+      "\"relayed_request\") on /api/ping, which needs no token, naming "
+      "the header and the rule",
+      len(_relayed_ping_answers) == len(_RELAYED_HEADERS_SENT)
+      and all(_is_relayed_refusal(status, reply,
+                                  _expected_relayed_label(header_name))
+              for header_name, (status, reply)
+              in _relayed_ping_answers.items()),
+      {header_name: answer[0]
+       for header_name, answer in _relayed_ping_answers.items()})
+check("-- and so are the dashboard page, an admin read and a status-token "
+      "read",
+      all(_is_relayed_refusal(status, reply, "X-Forwarded-*")
+          for status, reply in _relayed_route_answers.values()),
+      {name: answer[0] for name, answer in _relayed_route_answers.items()})
+check("-- an empty Via header is refused too: presence counts",
+      _is_relayed_refusal(*_empty_via_answer, "Via"), _empty_via_answer)
+check("-- a prefix match is named by the agent's own label, never by the "
+      "name sent",
+      _is_relayed_refusal(*_odd_prefix_answer, "X-Forwarded-*")
+      and "Zz" not in json.dumps(_odd_prefix_answer[1]),
+      _odd_prefix_answer)
+
+_relayed_last_used_before = listed_status_token(companion_token_id).get(
+    "last_used_at")
+pairing_clock.now_seconds += 7
+_device_calls_before_relayed_write = len(_device_calls)
+_state_before_relayed_write = _what_a_write_would_change()
+_trip_wire_originals = _set_trip_wires(_FUNCTIONS_THAT_REACH_OUT)
+try:
+    with (contextlib.redirect_stdout(_relayed_console),
+          contextlib.redirect_stderr(_relayed_console)):
+        _relayed_write_answer = status_or_error(
+            post_json, "/api/identify", {"esa_id": "MOCK-5N-0001"},
+            headers={"X-Forwarded-For": "192.0.2.60"})
+        _relayed_status_read = status_or_error(
+            status_call, "/api/health", companion_status_token,
+            headers={"CF-Connecting-IP": "192.0.2.60"})
+        _relayed_requests_sent += 2
+finally:
+    _remove_trip_wires(_FUNCTIONS_THAT_REACH_OUT, _trip_wire_originals)
+_changed_by_relayed_write = sorted(
+    part for part, value in _what_a_write_would_change().items()
+    if value != _state_before_relayed_write.get(part))
+check("a relayed write is refused before it is read: no device call, and "
+      "nothing changes",
+      _is_relayed_refusal(*_relayed_write_answer, "X-Forwarded-*")
+      and len(_device_calls) == _device_calls_before_relayed_write
+      and _changed_by_relayed_write == [],
+      (_relayed_write_answer, _changed_by_relayed_write,
+       _device_calls[_device_calls_before_relayed_write:]))
+check("-- and a relayed status-token read is refused without counting as "
+      "the token's use",
+      _is_relayed_refusal(*_relayed_status_read, "CF-*")
+      and listed_status_token(companion_token_id).get("last_used_at")
+      == _relayed_last_used_before,
+      (_relayed_status_read,
+       listed_status_token(companion_token_id).get("last_used_at")))
+
+_relayed_console_text = _relayed_console.getvalue()
+check("the console says why once, then shows each refusal as a 403 line, "
+      "and no traceback",
+      _relayed_console_text.count(
+          "[api] refused a request that came through a proxy or tunnel")
+      == 1
+      and _relayed_console_text.count('" 403 ') == _relayed_requests_sent
+      and "Traceback" not in _relayed_console_text,
+      _masked(_relayed_console_text))
+
+# Every route, not only the few above: a relayed request with the admin
+# token to each route in api.py's own tables, the open routes, the
+# event stream, a mock control and a path with no route, so a route
+# added later, or a handler that routes before the check, is caught
+# here. Until the final review of 2026-12-10 the records said "every
+# route" on the strength of the six routes above.
+_relayed_sweep_get_paths = sorted(
+    (set(_GET_ROUTE_HANDLERS) - {"/api/events"})
+    | {"/", "/api/ping", "/api/nope"})
+_relayed_sweep_post_paths = sorted(
+    set(_POST_ROUTE_HANDLERS)
+    | {"/api/pair/claim", "/api/mock/reset", "/api/nope"})
+_relayed_sweep_headers = {"X-Forwarded-For": "192.0.2.60"}
+_relayed_sweep_console = io.StringIO()
+_device_calls_before_relayed_sweep = len(_device_calls)
+_state_before_relayed_sweep = _what_a_write_would_change()
+_trip_wire_originals = _set_trip_wires(_guarded_functions)
+try:
+    with (contextlib.redirect_stdout(_relayed_sweep_console),
+          contextlib.redirect_stderr(_relayed_sweep_console)):
+        _relayed_sweep_answers = {
+            f"GET {path}": status_or_error(
+                call, path, headers=_relayed_sweep_headers)
+            for path in _relayed_sweep_get_paths}
+        _relayed_sweep_answers.update({
+            f"POST {path}": status_or_error(
+                post_json, path, {}, _relayed_sweep_headers)
+            for path in _relayed_sweep_post_paths})
+        _relayed_events_status = event_stream_status(
+            dict(_relayed_sweep_headers, **{"X-Agent-Token": TOKEN}))
+finally:
+    _remove_trip_wires(_guarded_functions, _trip_wire_originals)
+_changed_by_relayed_sweep = sorted(
+    part for part, value in _what_a_write_would_change().items()
+    if value != _state_before_relayed_sweep.get(part))
+_relayed_sweep_misses = {
+    name: answer[0] for name, answer in _relayed_sweep_answers.items()
+    if not _is_relayed_refusal(*answer, "X-Forwarded-*")}
+check("a relayed request is refused (403) on every route in api.py's "
+      "tables, GET and POST, sent with the admin token, and on the open "
+      "routes, the event stream, a mock control and a path with no "
+      "route: no device call, no save, nothing changes",
+      _relayed_sweep_misses == {} and _relayed_events_status == 403
+      and len(_device_calls) == _device_calls_before_relayed_sweep
+      and _changed_by_relayed_sweep == []
+      and "Traceback" not in _relayed_sweep_console.getvalue(),
+      (_relayed_sweep_misses, _relayed_events_status,
+       _changed_by_relayed_sweep,
+       _device_calls[_device_calls_before_relayed_sweep:]))
+
+
+def _answers_in(received):
+    """
+    (status, body) of each HTTP answer in `received`, read one after
+    another by Content-Length: a second answer starts straight after
+    the first one's body, with no line break between them.
+    """
+    answers = []
+    while True:
+        head, separator, rest = received.partition(b"\r\n\r\n")
+        if not separator:
+            return answers
+        status_words = head.split(b"\r\n", 1)[0].split()
+        length_match = re.search(rb"(?im)^content-length:[ \t]*(\d+)", head)
+        body_length = (int(length_match.group(1)) if length_match
+                       else len(rest))
+        answers.append((int(status_words[1]) if len(status_words) > 1
+                        else 0, rest[:body_length]))
+        received = rest[body_length:]
+
+
+def answers_on_one_connection(port, request_bytes):
+    """
+    (the status of every answer sent on one connection carrying
+    `request_bytes`, read until the agent closes it; the first answer's
+    body as JSON, or None). The statuses are None when the agent never
+    closed the connection: it was waiting for another request.
+    """
+    with socket.create_connection(("127.0.0.1", port),
+                                  timeout=10) as raw_socket:
+        raw_socket.sendall(request_bytes)
+        try:
+            received = _read_until_closed(raw_socket)
+        except TimeoutError:
+            return None, None
+    answers = _answers_in(received)
+    statuses = [status for status, _body in answers]
+    try:
+        return statuses, json.loads(answers[0][1])
+    except (IndexError, ValueError):
+        return statuses, None
+
+
+def relayed_request_hiding(method, hidden_request, body_framing):
+    """
+    A relayed request (X-Forwarded-For) to /, whose body is a whole
+    second request, framed by Content-Length or as one chunk: what a
+    relay that forwards bodies and reuses its connection could send.
+    """
+    request_head = (method + b" / HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"X-Forwarded-For: 192.0.2.60\r\n")
+    if body_framing == "content-length":
+        return (request_head + b"Content-Length: %d\r\n\r\n"
+                % len(hidden_request) + hidden_request)
+    return (request_head + b"Transfer-Encoding: chunked\r\n\r\n"
+            + b"%x\r\n" % len(hidden_request) + hidden_request
+            + b"\r\n0\r\n\r\n")
+
+
+def hidden_get(path, header_bytes=b""):
+    """A whole GET request, to be hidden in a relayed request's body."""
+    return (b"GET " + path + b" HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            + header_bytes + b"Connection: close\r\n\r\n")
+
+
+# A refusal that left its connection open read whatever followed as the
+# next request, and a request hidden in a relayed request's body carries
+# no relay header of its own (found in review, 2026-12-10: GET /api/ping
+# hidden in a relayed GET / was answered 200).
+_hidden_status_read = hidden_get(
+    b"/api/capacity",
+    f"X-Status-Token: {companion_status_token}\r\n".encode())
+_smuggled_requests = {
+    "GET, Content-Length, hiding /api/ping": relayed_request_hiding(
+        b"GET", hidden_get(b"/api/ping"), "content-length"),
+    "GET, chunked, hiding /api/ping": relayed_request_hiding(
+        b"GET", hidden_get(b"/api/ping"), "chunked"),
+    "POST, chunked, hiding /api/ping": relayed_request_hiding(
+        b"POST", hidden_get(b"/api/ping"), "chunked"),
+    "GET, Content-Length, hiding a status read": relayed_request_hiding(
+        b"GET", _hidden_status_read, "content-length"),
+    "GET, chunked, hiding a status read": relayed_request_hiding(
+        b"GET", _hidden_status_read, "chunked"),
+}
+_smuggled_last_used_before = listed_status_token(companion_token_id).get(
+    "last_used_at")
+pairing_clock.now_seconds += 7
+_smuggling_console = io.StringIO()
+with (contextlib.redirect_stdout(_smuggling_console),
+      contextlib.redirect_stderr(_smuggling_console)):
+    _smuggled_answers = {
+        name: answers_on_one_connection(7431, request_bytes)
+        for name, request_bytes in _smuggled_requests.items()}
+check("a relayed request gets one answer and its connection is closed: a "
+      "request hidden in its body (Content-Length or chunked, under a GET "
+      "or a POST) is never read",
+      all(statuses == [403]
+          and _is_relayed_refusal(403, reply, "X-Forwarded-*")
+          for statuses, reply in _smuggled_answers.values()),
+      {name: answer[0] for name, answer in _smuggled_answers.items()})
+check("-- so the hidden request reaches no route: no /api/ping answer in "
+      "the console, and the status token's last use is unchanged",
+      "/api/ping" not in _smuggling_console.getvalue()
+      and listed_status_token(companion_token_id).get("last_used_at")
+      == _smuggled_last_used_before,
+      (_masked(_smuggling_console.getvalue()),
+       listed_status_token(companion_token_id).get("last_used_at")))
+
+# Python's header parser stops at the first line it cannot read as a
+# header and keeps the rest as a body, so a relay's header after such a
+# line was not a header at all to the relayed check.
+# A line that only ends the block early ("Foo: bar\r\r\n" reads as a
+# header and then an empty line) records no defect, and a folded line
+# joins the relay's header into Foo's value (both found in review,
+# 2026-12-10).
+_MALFORMED_HEADER_LINES = {
+    "a space before the colon": b"Foo : bar\r\n",
+    "a line with no colon": b"Foo\r\n",
+    "a name with a byte above 0x7f": b"F\xf6o: bar\r\n",
+    "a line that ends the block early": b"Foo: bar\r\r\n",
+    "the relay's header folded onto the line before": b"Foo: bar\r\n ",
+}
+with (contextlib.redirect_stdout(_smuggling_console),
+      contextlib.redirect_stderr(_smuggling_console)):
+    _malformed_header_answers = {
+        name: answers_on_one_connection(
+            7431, b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            + header_line + b"X-Forwarded-For: 192.0.2.60\r\n\r\n")
+        for name, header_line in _MALFORMED_HEADER_LINES.items()}
+check("a header block that did not parse to its end is refused (400) and "
+      "its connection closed, so no relay header can hide after a "
+      "malformed line",
+      all(statuses == [400] and reply
+          == {"error": relayed_requests.MALFORMED_HEADERS_MESSAGE}
+          for statuses, reply in _malformed_header_answers.values()),
+      _malformed_header_answers)
+
+# Under multipart/* or message/* Python's parser reads what follows the
+# header block as parts or a nested message, so a line that ends the
+# block early hides the relay's header with no sign at all; until
+# 2026-12-10 a well-formed request of either type was also refused, as
+# a header line that could not be read.
+_NESTED_HEADER_LINES = {
+    "a relay's header hidden under message/rfc822":
+        b"Content-Type: message/rfc822\r\nFoo: bar\r\r\n"
+        b"X-Forwarded-For: 192.0.2.60\r\n",
+    "a relay's header hidden in a multipart part":
+        b"Content-Type: multipart/mixed; boundary=b\r\nFoo: bar\r\r\n"
+        b"--b\r\nX-Forwarded-For: 192.0.2.60\r\n\r\nx\r\n--b--\r\n",
+}
+_status_tokens_before_nested = listed_status_tokens()
+with (contextlib.redirect_stdout(_smuggling_console),
+      contextlib.redirect_stderr(_smuggling_console)):
+    _nested_answers = {
+        name: answers_on_one_connection(
+            7431, b"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            + header_lines + b"\r\n")
+        for name, header_lines in _NESTED_HEADER_LINES.items()}
+    _nested_answers["GET /api/ping as message/rfc822"] = (
+        status_or_error(call, "/api/ping",
+                        headers={"Content-Type": "message/rfc822"}))
+    _nested_answers["an admin POST as multipart/form-data"] = (
+        status_or_error(post_json, "/api/status-tokens",
+                        {"token_name": "multipart"},
+                        {"Content-Type": "multipart/form-data; boundary=x"}))
+check("a multipart/* or message/* request is refused (415) with a reason "
+      "of its own, so no relay header can hide under it; nothing issued",
+      all(answer[0] in (415, [415]) and answer[1]
+          == {"error": relayed_requests.NESTED_CONTENT_TYPE_MESSAGE}
+          for answer in _nested_answers.values())
+      and listed_status_tokens() == _status_tokens_before_nested,
+      _nested_answers)
+
+# A target urlparse cannot read (a bracket with no partner) ended the
+# handler's thread, with a traceback and no answer at all; and as the
+# target is read before the relayed check, a relayed one got no 403
+# (found in review, 2026-12-10).
+_unreadable_target_requests = {
+    "GET": b"GET http://[::1/api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    "POST": b"POST http://[::1/api/status-tokens HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+    "relayed GET": b"GET http://[::1/ HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                   b"X-Forwarded-For: 192.0.2.60\r\n\r\n",
+}
+_unreadable_target_console = io.StringIO()
+with (contextlib.redirect_stdout(_unreadable_target_console),
+      contextlib.redirect_stderr(_unreadable_target_console)):
+    _unreadable_target_answers = {
+        name: answers_on_one_connection(7431, request_bytes)
+        for name, request_bytes in _unreadable_target_requests.items()}
+check("a target that cannot be read as a URL is a 400 that names nothing "
+      "sent and closes the connection, a relayed one is still the 403, "
+      "and no traceback reaches the console",
+      _unreadable_target_answers["GET"]
+      == ([400], {"error": api.UNREADABLE_TARGET_MESSAGE})
+      and _unreadable_target_answers["POST"]
+      == ([400], {"error": api.UNREADABLE_TARGET_MESSAGE})
+      and _unreadable_target_answers["relayed GET"][0] == [403]
+      and _is_relayed_refusal(403, _unreadable_target_answers[
+          "relayed GET"][1], "X-Forwarded-*")
+      and "Traceback" not in _unreadable_target_console.getvalue(),
+      (_unreadable_target_answers,
+       _unreadable_target_console.getvalue()[-2000:]))
+
+# The agent serves GET and POST only, and http.server answered every
+# other method with its own 501 page, a relayed one included, which
+# does not say what was wrong (found in review, 2026-12-10).
+_relayed_other_method_console = io.StringIO()
+with (contextlib.redirect_stdout(_relayed_other_method_console),
+      contextlib.redirect_stderr(_relayed_other_method_console)):
+    _relayed_other_methods = {
+        method: answers_on_one_connection(
+            7431, method + b" /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"X-Forwarded-For: 192.0.2.60\r\n\r\n")
+        for method in (b"PUT", b"PATCH", b"DELETE", b"OPTIONS")}
+    with socket.create_connection(("127.0.0.1", 7431),
+                                  timeout=10) as _head_socket:
+        _head_socket.sendall(b"HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                             b"Forwarded: for=192.0.2.60\r\n\r\n")
+        _relayed_head_bytes = _read_until_closed(_head_socket)
+    _unrelayed_other_methods = {
+        method: answers_on_one_connection(
+            7431, method + b" /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"\r\n")[0]
+        for method in (b"PUT", b"HEAD", b"OPTIONS")}
+check("a relayed PUT, PATCH, DELETE, OPTIONS or HEAD is the relayed 403 "
+      "too, its connection closed, a HEAD's with no body",
+      all(statuses == [403]
+          and _is_relayed_refusal(403, reply, "X-Forwarded-*")
+          for statuses, reply in _relayed_other_methods.values())
+      and _relayed_head_bytes.startswith(b"HTTP/1.1 403 ")
+      and _relayed_head_bytes.endswith(b"\r\n\r\n")
+      and b"Connection: close" in _relayed_head_bytes,
+      (_relayed_other_methods, _relayed_head_bytes))
+check("-- while one that is not relayed is still http.server's 501",
+      _unrelayed_other_methods == {b"PUT": [501], b"HEAD": [501],
+                                   b"OPTIONS": [501]},
+      _unrelayed_other_methods)
+
+# No false alarm: what a browser, the Windows app or Docker Desktop
+# sends carries none of these headers, and the Host header, which
+# differs on every one of them, is not checked at all.
+_browser_headers = {
+    "Origin": "http://127.0.0.1:7431", "Referer": "http://127.0.0.1:7431/",
+    "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors",
+    "Accept-Language": "en-GB,en;q=0.9", "DNT": "1",
+    "Upgrade-Insecure-Requests": "1",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+
+def _status_with_host(host_header):
+    """The status of an admin GET /api/status sent with this Host."""
+    host_connection = http.client.HTTPConnection("127.0.0.1", 7431,
+                                                 timeout=10)
+    try:
+        host_connection.request("GET", "/api/status", headers={
+            "Host": host_header, "X-Agent-Token": TOKEN})
+        host_response = host_connection.getresponse()
+        host_response.read()
+        return host_response.status
+    finally:
+        host_connection.close()
+
+
+_unrelayed_statuses = {
+    "a browser's headers, /api/ping": call("/api/ping",
+                                           headers=_browser_headers)[0],
+    "a browser's headers, /api/status": call("/api/status",
+                                             headers=_browser_headers)[0],
+    "Host: host.docker.internal": _status_with_host(
+        "host.docker.internal:7431"),
+    "Host: a .local name": _status_with_host("my-pc.local:7431"),
+}
+check("no false alarm: a browser's own headers, and a Host header naming "
+      "host.docker.internal or a .local name, are served as before",
+      set(_unrelayed_statuses.values()) == {200}, _unrelayed_statuses)
+
+_documented_relay_labels = set(table_keys(
+    documented_sections(_companion_doc).get("### Relayed requests", "")))
+_refused_relay_labels = (
+    set(relayed_requests.RELAYED_HEADER_LABELS.values())
+    | set(relayed_requests.RELAYED_HEADER_PREFIX_LABELS.values()))
+check("docs/companion-services.md lists exactly the headers refused",
+      _documented_relay_labels == _refused_relay_labels,
+      sorted(_documented_relay_labels ^ _refused_relay_labels))
+check("-- and relayed_requests.py imports nothing of the agent's, so "
+      "neither api.py nor the status listener can pull the other in "
+      "through it: email.errors alone, for the parser's defects",
+      _imported_modules(relayed_requests) == {"__future__", "email.errors"},
+      _imported_modules(relayed_requests))
 
 
 print("\n== web dashboard ==")
@@ -3518,6 +4129,39 @@ for _request_line, _description in (
     check(f"the access log does not print a pairing secret: {_description}",
           _SAMPLE_PAIRING_SECRET not in _logged_output
           and "<redacted>" in _logged_output, _logged_output)
+# parse_qs decodes a parameter's name, so ?%74oken= reaches a route as
+# ?token= (/api/events let the admin token in that way), while the
+# scrub read names as written: until 2026-12-10 such a line was printed
+# whole.
+for _request_line, _description in (
+        (f"GET /api/history?%74oken={TOKEN} HTTP/1.1",
+         "a token whose name is %-escaped"),
+        (f"GET /api/capacity?all=1&status%5Ftoken={TOKEN} HTTP/1.1",
+         "a status token whose name is %-escaped"),
+        (f"GET /api/status?a=1;St%61tus_Token={TOKEN} HTTP/1.1",
+         "an escaped name in capitals, after a ;")):
+    _logged_output = _capture_access_log(_request_line)
+    check(f"the access log does not print the token: {_description}",
+          TOKEN not in _logged_output and "<redacted>" in _logged_output,
+          _logged_output.replace(TOKEN, "<THE TOKEN>"))
+_logged_output = _capture_access_log(
+    "GET /api/history?since=%31&x%20y=2 HTTP/1.1")
+check("-- while an escaped parameter that is no secret prints as sent",
+      "/api/history?since=%31&x%20y=2 HTTP/1.1" in _logged_output,
+      _logged_output)
+# A request line is whatever the client sent. http.server escapes its
+# control characters in the log_message api.py replaces, and until
+# 2026-12-10 the replacement printed them raw, so an escape sequence in
+# a request line could clear or recolour the console testers copy from.
+# The status listener escapes through the same function.
+_logged_output = _capture_access_log(
+    "GET /api/nope\x1b[2J\x07\x9b1m\\x9b HTTP/1.1")
+check("the access log escapes a request line's control characters, and "
+      "doubles a backslash so an escape cannot be faked",
+      "/api/nope\\x1b[2J\\x07\\x9b1m\\\\x9b HTTP/1.1" in _logged_output
+      and not any(character in _logged_output
+                  for character in ("\x1b", "\x07", "\x9b")),
+      repr(_logged_output))
 _logged_output = _capture_access_log(f"GET /api/events?token={TOKEN} HTTP/1.1")
 check("the event stream's routine 200 is not access-logged",
       _logged_output == "", _logged_output.replace(TOKEN, "<THE TOKEN>"))
@@ -3944,6 +4588,32 @@ try:
           any(severity == SEVERITY_CRITICAL and "Cannot reach" in message
               for title, message, severity in _no_drobo_notifier.sent),
           _no_drobo_notifier.sent)
+
+    # The owner's unreachable message carries discovery's own words,
+    # which on a real network name serials, addresses and this PC's
+    # networks. A companion reads the fixed sentence instead. The token
+    # is issued on this agent's own memory-only store.
+    _no_drobo_status_token = (api._ApiRequestHandler.issued_status_tokens
+                              .issue("unreachable check")["status_token"])
+    _no_drobo_status_request = urllib.request.Request(
+        f"http://127.0.0.1:{_NO_DROBO_AGENT_PORT}/api/alerts",
+        headers={"X-Status-Token": _no_drobo_status_token})
+    with urllib.request.urlopen(_no_drobo_status_request,
+                                timeout=10) as _no_drobo_response:
+        _no_drobo_status_text = _no_drobo_response.read().decode("utf-8")
+    _no_drobo_status_alerts = {
+        alert.get("key"): alert.get("message") for alert
+        in json.loads(_no_drobo_status_text).get("alerts", [])}
+    check("-- and a status token reads it as the fixed sentence, with "
+          "none of discovery's own words",
+          _no_drobo_status_alerts.get("unreachable")
+          == status_alerts.FIXED_ALERT_SENTENCES["unreachable"]
+          and "no Drobo found" in _unreachable_message
+          and not any(owner_words in _no_drobo_status_text
+                      for owner_words in ("no Drobo found", "config",
+                                          "Tried", "192.0.2.")),
+          _no_drobo_status_text.replace(_no_drobo_status_token,
+                                        "<the status token>"))
     status, reply = _call_no_drobo_agent("/api/status")
     check("/api/status says unreachable rather than failing",
           status == 200 and reply.get("reachable") is False, (status, reply))
@@ -5100,6 +5770,1286 @@ check("-- naming the port and the config file to change it in",
       _other_errors)
 check("-- also before it has started its monitor",
       _monitor_start_calls == [], len(_monitor_start_calls))
+
+print("\n== the status listener for companions ==")
+# A second, separate listener, off by default, that answers GET
+# /api/capacity, /api/health and /api/alerts to a status token and
+# nothing else, so a companion on another machine never needs the whole
+# agent on the network. Everything here is on free loopback ports, with
+# its own simulated Monitor and memory-only status tokens, and every
+# listener started is stopped whatever happens.
+
+
+def _distinct_free_loopback_ports(count):
+    """`count` different ports nothing on loopback is using, chosen by
+    the OS with every probe held open until all are chosen."""
+    probes = []
+    try:
+        for _probe_number in range(count):
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probes.append(probe)
+            probe.bind(("127.0.0.1", 0))
+        return [probe.getsockname()[1] for probe in probes]
+    finally:
+        for probe in probes:
+            probe.close()
+
+
+def listener_answer(port, path, headers=None, method="GET", body=None,
+                    source_address=None):
+    """
+    (status, the response headers with lower-case names, the reply as
+    JSON or None) of one request to 127.0.0.1:`port`, through
+    http.client: no proxy, and a chosen source address when asked.
+    """
+    listener_connection = http.client.HTTPConnection(
+        "127.0.0.1", port, timeout=10, source_address=source_address)
+    try:
+        listener_connection.request(method, path, body=body,
+                                    headers=headers or {})
+        listener_response = listener_connection.getresponse()
+        reply_bytes = listener_response.read()
+        response_headers = {name.lower(): value for name, value
+                            in listener_response.getheaders()}
+        status = listener_response.status
+    finally:
+        listener_connection.close()
+    try:
+        return status, response_headers, json.loads(reply_bytes)
+    except ValueError:
+        return status, response_headers, None
+
+
+def listener_read(port, path, status_token, extra_headers=None):
+    """listener_answer() for a GET sent the way a companion sends it."""
+    request_headers = {"X-Status-Token": status_token}
+    request_headers.update(extra_headers or {})
+    return listener_answer(port, path, headers=request_headers)
+
+
+def listener_raw_answer(port, request_target, header_bytes=b""):
+    """(status, the JSON body or None) of one GET sent byte for byte."""
+    with socket.create_connection(("127.0.0.1", port),
+                                  timeout=10) as raw_socket:
+        raw_socket.sendall(_raw_get(request_target, header_bytes))
+        answer = _read_until_closed(raw_socket)
+    head, _separator, body = answer.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].split()
+    status = int(status_line[1]) if len(status_line) > 1 else 0
+    try:
+        return status, json.loads(body)
+    except ValueError:
+        return status, None
+
+
+def _cannot_use_address(os_error):
+    """True when an OSError means this machine has no such address."""
+    return (os_error.errno == errno.EADDRNOTAVAIL
+            or getattr(os_error, "winerror", None) == 10049)
+
+
+def bytes_sent_to_client_at(port, source_host, status_token):
+    """
+    What a listener sends to a connection from `source_host`: b"" when
+    it closes on it (a reset counts as nothing sent), or None when this
+    machine cannot send from that address.
+    """
+    try:
+        raw_socket = socket.create_connection(
+            ("127.0.0.1", port), timeout=10, source_address=(source_host, 0))
+    except OSError as exc:
+        if _cannot_use_address(exc):
+            return None
+        raise
+    with raw_socket:
+        try:
+            raw_socket.sendall(_raw_get(
+                b"/api/health",
+                f"X-Status-Token: {status_token}\r\n".encode()))
+            return _read_until_closed(raw_socket)
+        except (ConnectionResetError, ConnectionAbortedError,
+                BrokenPipeError):
+            return b""
+
+
+def statuses_and_clean_close(port, request_bytes):
+    """
+    (the status of every answer sent on one connection carrying
+    `request_bytes`, and whether the connection then closed cleanly
+    rather than being reset). A socket closed with request bytes still
+    unread is reset, and on Windows the client then sees a connection
+    error in place of the answer. On Linux the reset follows the close,
+    after the answer has been read, so one more byte is sent a moment
+    later: a reset makes that send fail, a clean close lets it go.
+    """
+    received = b""
+    with socket.create_connection(("127.0.0.1", port),
+                                  timeout=10) as raw_socket:
+        try:
+            raw_socket.sendall(request_bytes)
+            while chunk := raw_socket.recv(4096):
+                received += chunk
+            time.sleep(0.2)
+            raw_socket.send(b"\r\n")
+        except (ConnectionResetError, ConnectionAbortedError,
+                BrokenPipeError):
+            return [status for status, _body in _answers_in(received)], False
+    return [status for status, _body in _answers_in(received)], True
+
+
+class _ConsoleFailingForTheListener(io.TextIOBase):
+    """
+    A stdout that fails, the way a closed pipe, a full disk or a closed
+    file makes print fail, for every line the status listener writes,
+    and passes every other thread's lines to the console it replaced.
+    """
+
+    def __init__(self, failure):
+        super().__init__()
+        self.failure = failure
+        self.failed_writes = 0
+        self.real_console = sys.stdout
+
+    def write(self, text):
+        if not text.startswith("[status-listener] "):
+            return self.real_console.write(text)
+        self.failed_writes += 1
+        raise self.failure
+
+
+def bytes_sent_while_console_fails(failing_console, port, source_host,
+                                   status_token):
+    """
+    bytes_sent_to_client_at() with `failing_console` as stdout, or the
+    error the connection ended in: a listener whose serving thread died
+    leaves its port bound, and a connection then waits for an answer
+    that never comes.
+    """
+    with contextlib.redirect_stdout(failing_console):
+        try:
+            return bytes_sent_to_client_at(port, source_host, status_token)
+        except OSError as exc:
+            return repr(exc)
+
+
+#: What each listener check printed, for the logging check at the end.
+_listener_console_texts = []
+
+
+@contextlib.contextmanager
+def listener_console():
+    """Capture stdout and stderr for the block, and keep what was
+    printed for the logging check."""
+    captured = io.StringIO()
+    with (contextlib.redirect_stdout(captured),
+          contextlib.redirect_stderr(captured)):
+        yield captured
+    _listener_console_texts.append(captured.getvalue())
+
+
+#: Stands for a key left out of status_listener, in the refusal table.
+_KEY_LEFT_OUT = object()
+
+#: The six keys GET /api/status-tokens reports the listener with.
+_LISTENER_STATE_KEYS = {"enabled", "listening", "bind", "port",
+                        "allowed_clients", "not_listening_reason"}
+
+(_listener_agent_port, _listener_port, _held_port,
+ _blocked_agent_port) = _distinct_free_loopback_ports(4)
+_listener_config = config.load(
+    _write_config_on_port("listener", _listener_agent_port))
+_listener_admin_token = _listener_config["agent"]["token"]
+
+
+def _listener_block_with(**overrides):
+    """A status_listener block that would start, with `overrides` laid
+    over it (_KEY_LEFT_OUT drops a key)."""
+    listener_block = {"enabled": True, "bind": "127.0.0.1",
+                      "port": _listener_port,
+                      "allowed_clients": ["127.0.0.1"]}
+    listener_block.update(overrides)
+    return {key: value for key, value in listener_block.items()
+            if value is not _KEY_LEFT_OUT}
+
+
+def _config_with_listener(listener_block, **agent_overrides):
+    """_listener_config with this status_listener block, and agent
+    keys changed as given."""
+    return dict(_listener_config,
+                agent=dict(_listener_config["agent"], **agent_overrides),
+                status_listener=listener_block)
+
+
+# -- off by default, and nothing existing changed --------------------
+
+_default_listener_console = io.StringIO()
+_default_listener_state = status_listener.ListenerState.from_config(
+    _listener_config)
+with contextlib.redirect_stdout(_default_listener_console):
+    _default_listener = status_listener.start_status_listener(
+        _listener_config, None, None, _default_listener_state)
+check("the status listener is off by default: a new config block, every "
+      "existing key as it was",
+      config.DEFAULTS["status_listener"]
+      == {"enabled": False, "bind": "127.0.0.1", "port": 7421,
+          "allowed_clients": []}
+      and list(config.DEFAULTS) == ["agent", "drobo", "updates", "alerts",
+                                    "notify", "photos", "status_listener"]
+      and config.DEFAULTS["agent"]
+      == {"bind": "127.0.0.1", "port": 7420, "token": "",
+          "poll_seconds": 10, "history_length": 8640},
+      (config.DEFAULTS["status_listener"], config.DEFAULTS["agent"]))
+check("-- and a default config starts nothing, prints nothing, and its "
+      "state says off with no reason",
+      _default_listener is None
+      and _default_listener_console.getvalue() == ""
+      and _default_listener_state.as_dict()
+      == {"enabled": False, "listening": False, "bind": "127.0.0.1",
+          "port": 7421, "allowed_clients": [],
+          "not_listening_reason": None},
+      (_default_listener, _default_listener_console.getvalue(),
+       _default_listener_state.as_dict()))
+
+# -- settings refused, each with its reason ----------------------------
+
+#: (block overrides, the key the refusal must name, words it must hold)
+_REFUSED_LISTENER_SETTINGS = (
+    ({"allowed_clients": []}, "allowed_clients", "is empty"),
+    ({"allowed_clients": _KEY_LEFT_OUT}, "allowed_clients", "is empty"),
+    ({"allowed_clients": "127.0.0.1"}, "allowed_clients", "must be a list"),
+    ({"allowed_clients": [f"127.0.0.{host}" for host in range(1, 18)]},
+     "allowed_clients", "more than 16"),
+    ({"allowed_clients": ["::1"]}, "allowed_clients", "IPv4 only"),
+    ({"allowed_clients": ["fe80::1"]}, "allowed_clients", "IPv4 only"),
+    ({"allowed_clients": ["fd7a:115c:a1e0::1"]}, "allowed_clients",
+     "IPv4 only"),
+    ({"allowed_clients": ["192.0.2.20"]}, "allowed_clients",
+     "not a private address"),
+    ({"allowed_clients": ["100.64.0.1"]}, "allowed_clients",
+     "100.64.0.0/10"),
+    ({"allowed_clients": ["100.100.100.100/32"]}, "allowed_clients",
+     "not a private address"),
+    ({"allowed_clients": ["0.0.0.0/0"]}, "allowed_clients",
+     "not a private address"),
+    ({"allowed_clients": ["10.0.0.0/7"]}, "allowed_clients",
+     "not a private address"),
+    ({"allowed_clients": ["10.20.30.5/24"]}, "allowed_clients",
+     "host bits"),
+    ({"allowed_clients": ["not an address"]}, "allowed_clients",
+     "not an IPv4 address or network"),
+    ({"allowed_clients": ["10.20.30.20:7421"]}, "allowed_clients",
+     "an address with a port: write the address alone"),
+    ({"allowed_clients": [7]}, "allowed_clients",
+     "not an IPv4 address or network"),
+    ({"allowed_clients": ["\x1b[31m"]}, "allowed_clients", "\\u001b"),
+    ({"bind": "0.0.0.0"}, "bind", "every address this PC has"),
+    ({"bind": "localhost"}, "bind", "must be one IPv4 address"),
+    ({"bind": "::1"}, "bind", "IPv4 only"),
+    ({"bind": "192.0.2.1"}, "bind", "not a private address"),
+    ({"bind": "100.64.0.1"}, "bind", "not a private address"),
+    ({"bind": ""}, "bind", "must be one IPv4 address"),
+    ({"bind": 7}, "bind", "must be one IPv4 address"),
+    ({"port": 0}, "port", "whole number from 1 to 65535"),
+    ({"port": 65536}, "port", "whole number from 1 to 65535"),
+    ({"port": "7421"}, "port", "whole number from 1 to 65535"),
+    ({"port": True}, "port", "whole number from 1 to 65535"),
+    ({"port": 7.5}, "port", "whole number from 1 to 65535"),
+    ({"port": _listener_agent_port}, "port", "other than agent.port"),
+    ({"bind": "10.20.30.10", "allowed_clients": ["10.20.30.0/24"]},
+     "allowed_clients", "the listener's own address 10.20.30.10"),
+    ({"bind": "10.20.30.10", "allowed_clients": ["127.0.0.1"]},
+     "allowed_clients", "a loopback address, but the listener binds "
+                        "10.20.30.10"),
+    ({"bind": "10.20.30.10", "allowed_clients": ["127.0.0.0/8"]},
+     "allowed_clients", "a loopback address"),
+)
+
+
+def _listener_refusal(listener_block, agent_overrides=None):
+    """
+    (the refusal read_listener_settings raised, or None; what
+    start_status_listener returned; the state it left; what it
+    printed) for one status_listener block. A listener started by
+    mistake is stopped at once.
+    """
+    refused_config = _config_with_listener(listener_block,
+                                           **(agent_overrides or {}))
+    try:
+        status_listener.read_listener_settings(refused_config)
+        refusal_text = None
+    except status_listener.StatusListenerSettingsError as exc:
+        refusal_text = str(exc)
+    refused_state = status_listener.ListenerState.from_config(
+        refused_config)
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        started = status_listener.start_status_listener(
+            refused_config, None, None, refused_state, retry_seconds=0.2)
+    if started is not None:
+        started.stop()
+    return refusal_text, started, refused_state.as_dict(), printed.getvalue()
+
+
+def _refused_as_expected(refusal, key_name, expected_words):
+    """True when one refusal names its key, says why, does not start,
+    and says so on the console and in the state."""
+    refusal_text, started, state, printed = refusal
+    return (refusal_text is not None
+            and refusal_text.startswith(f"status_listener.{key_name} ")
+            and expected_words in refusal_text
+            and refusal_text.endswith(", so the status listener did not "
+                                      "start")
+            and "\x1b" not in refusal_text
+            and started is None
+            and state["listening"] is False
+            and state["not_listening_reason"] == refusal_text
+            and printed == f"[status-listener] not listening: "
+                           f"{refusal_text}\n")
+
+
+_listener_refusals = [
+    (overrides, key_name, expected_words,
+     _listener_refusal(_listener_block_with(**overrides)))
+    for overrides, key_name, expected_words in _REFUSED_LISTENER_SETTINGS]
+check("settings the listener cannot use are refused, each naming its key "
+      "and why, and it does not start: an empty or malformed allow-list, "
+      "IPv6, public, documentation, 100.64.0.0/10, a network wider than a "
+      "private range or with host bits set, 0.0.0.0, a host name, a bad "
+      "port or agent.port, and an allow-list holding the listener's own "
+      "address or, behind a bind that is not loopback, a loopback one",
+      len(_listener_refusals) == len(_REFUSED_LISTENER_SETTINGS)
+      and all(_refused_as_expected(refusal, key_name, expected_words)
+              for _overrides, key_name, expected_words, refusal
+              in _listener_refusals),
+      [(overrides, refusal[0], refusal[3])
+       for overrides, key_name, expected_words, refusal in _listener_refusals
+       if not _refused_as_expected(refusal, key_name, expected_words)])
+
+_switch_refusals = {
+    "enabled \"yes\"": _listener_refusal(
+        _listener_block_with(enabled="yes")),
+    "a block that is true": _listener_refusal(True),
+}
+check("-- only a JSON true switches it on: \"yes\", or a status_listener "
+      "that is not a block, leaves it off and says so",
+      all(started is None and state["enabled"] is False
+          and state["not_listening_reason"] is not None
+          and state["not_listening_reason"].endswith(
+              ", so the status listener stays off")
+          and printed == f"[status-listener] not listening: "
+                         f"{state['not_listening_reason']}\n"
+          for _refusal_text, started, state, printed
+          in _switch_refusals.values()),
+      _switch_refusals)
+_whole_agent_refusal = _listener_refusal(
+    _listener_block_with(allowed_clients=[]), {"bind": "0.0.0.0"})
+check("-- and with agent.bind 0.0.0.0 it warns that the whole agent is on "
+      "the network as well",
+      "[status-listener] agent.bind is 0.0.0.0, so the whole agent, admin "
+      "routes included, is on the network as well"
+      in _whole_agent_refusal[3]
+      and _whole_agent_refusal[1] is None,
+      _whole_agent_refusal[3])
+# A LAN address puts the admin routes on that network as surely as
+# 0.0.0.0 does, and until 2026-12-10 only 0.0.0.0 was warned about.
+_AGENT_BINDS_ON_THE_NETWORK = ("10.20.30.10", "", "agent-pc")
+_agent_bind_consoles = {
+    agent_bind: _listener_refusal(_listener_block_with(allowed_clients=[]),
+                                  {"bind": agent_bind})[3]
+    for agent_bind in _AGENT_BINDS_ON_THE_NETWORK
+    + ("127.0.0.1", "127.0.0.2", "localhost")}
+check("-- and for any agent.bind that is not loopback: an address on a "
+      "network, \"\" (every address) or a host name; never for a loopback "
+      "address or localhost",
+      all(("so the whole agent, admin routes included, is on the network "
+           "as well" in printed) == (agent_bind in _AGENT_BINDS_ON_THE_NETWORK)
+          for agent_bind, printed in _agent_bind_consoles.items())
+      and "[status-listener] agent.bind is 10.20.30.10, so the whole agent"
+      in _agent_bind_consoles["10.20.30.10"]
+      and '[status-listener] agent.bind is "", so the whole agent'
+      in _agent_bind_consoles[""],
+      _agent_bind_consoles)
+
+# Python's json reads Infinity, and int() refuses it with OverflowError,
+# which until 2026-12-10 came out of the listener's settings as a
+# traceback, with the listener off as well as on.
+_infinite_agent_port = json.loads('{"port": Infinity}')["port"]
+try:
+    _infinite_port_state = status_listener.ListenerState.from_config(
+        _config_with_listener(_listener_block_with(enabled=False),
+                              port=_infinite_agent_port)).as_dict()
+    _infinite_port_settings = status_listener.read_listener_settings(
+        _config_with_listener(_listener_block_with(),
+                              port=_infinite_agent_port))
+    _infinite_port_raised = None
+except Exception as exc:  # noqa: BLE001 - any exception here is the bug
+    _infinite_port_raised = exc
+check("an agent.port of Infinity in config.json raises nothing from the "
+      "listener's settings, off or on",
+      _infinite_port_raised is None
+      and _infinite_port_state["enabled"] is False
+      and _infinite_port_settings.port == _listener_port,
+      repr(_infinite_port_raised))
+
+_accepted_allow_lists = {
+    allowed_entry: status_listener.read_listener_settings(
+        _config_with_listener(_listener_block_with(
+            allowed_clients=[allowed_entry], _comment="ignored")))
+    for allowed_entry in ("127.0.0.1", "127.0.0.0/8", "10.0.0.0/8",
+                          "172.16.0.0/12", "192.168.0.0/16",
+                          "169.254.0.0/16", " 127.0.0.1 ")}
+_lan_settings = status_listener.read_listener_settings(_config_with_listener(
+    _listener_block_with(bind="10.20.30.10",
+                         allowed_clients=["10.20.30.20"])))
+check("loopback, RFC 1918 and link-local are accepted, spaces trimmed and "
+      "a _comment ignored; a LAN bind lets in a companion's own address",
+      [str(network) for settings in _accepted_allow_lists.values()
+       for network in settings.allowed_networks]
+      == ["127.0.0.1/32", "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
+          "192.168.0.0/16", "169.254.0.0/16", "127.0.0.1/32"]
+      and _lan_settings.bind_address == "10.20.30.10"
+      and [str(network) for network in _lan_settings.allowed_networks]
+      == ["10.20.30.20/32"],
+      (_accepted_allow_lists, _lan_settings))
+
+# Entries that can be used but are probably not what was meant start
+# all the same, with a console note: a LAN address behind a loopback
+# bind, which no companion elsewhere can reach, and a network wider than
+# /24, where a VPN server at home often puts devices away from home.
+_noted_start = _listener_refusal(_listener_block_with(
+    allowed_clients=["127.0.0.1", "10.20.0.0/16"]))
+_wide_lan_notes = status_listener.notes_on_allowed_clients(
+    status_listener.read_listener_settings(_config_with_listener(
+        _listener_block_with(bind="10.20.30.10",
+                             allowed_clients=["10.20.31.0/24",
+                                              "172.16.0.0/12"]))))
+check("an allow-list entry that is usable but probably not meant starts "
+      "the listener with a note on the console: a LAN address behind a "
+      "loopback bind, and a network wider than /24",
+      _noted_start[0] is None and _noted_start[1] is not None
+      and "[status-listener] note: status_listener.allowed_clients has "
+          "10.20.0.0/16, but the listener binds 127.0.0.1, which only "
+          "programs on this PC can reach" in _noted_start[3]
+      and "[status-listener] note: status_listener.allowed_clients has "
+          "10.20.0.0/16, 65536 addresses; a VPN server at home" in
+          _noted_start[3]
+      and "has 127.0.0.1" not in _noted_start[3]
+      and len(_wide_lan_notes) == 1
+      and "has 172.16.0.0/12, 1048576 addresses" in _wide_lan_notes[0],
+      (_noted_start[0], _noted_start[3], _wide_lan_notes))
+
+# -- a live listener --------------------------------------------------
+
+_listener_config["status_listener"] = _listener_block_with(
+    allowed_clients=["127.0.0.1", "127.0.0.4/30"])
+_listener_clock = _ManualClock(1_900_000_000.0)
+_listener_tokens = status_tokens.StatusTokens(clock=_listener_clock)
+_listener_token = _listener_tokens.issue("listener companion")[
+    "status_token"]
+_listener_monitor = Monitor(_listener_config, _RecordingNotifier())
+_listener_state = status_listener.ListenerState.from_config(_listener_config)
+_listener_main_server = _companion_listener = None
+_blocked_listener = _blocked_agent = _port_holder = None
+with contextlib.redirect_stdout(io.StringIO()):  # the monitor's own line
+    _listener_monitor.start()
+try:
+    _listener_main_server = api.build_http_server(
+        _listener_config, _listener_monitor,
+        PhotoStore(_listener_config["photos"]), None, _listener_tokens,
+        _listener_state)
+    threading.Thread(target=_listener_main_server.serve_forever,
+                     daemon=True).start()
+    _listener_monitor.driver.fail_bay(3)
+    _wait_for(lambda: any(alert["key"] == "drive-failed-3"
+                          for alert in _listener_monitor.active_alerts()))
+    with listener_console() as _listener_start_console:
+        _companion_listener = status_listener.start_status_listener(
+            _listener_config, _listener_monitor, _listener_tokens,
+            _listener_state, retry_seconds=0.2)
+    check("switched on, it listens and says where, for how many clients, "
+          "and what it answers",
+          _companion_listener is not None
+          and _listener_state.as_dict()["listening"] is True
+          and _listener_start_console.getvalue()
+          == f"[status-listener] listening on 127.0.0.1:{_listener_port} "
+             f"for 2 allowed client address(es); it answers GET "
+             f"/api/capacity, /api/health and /api/alerts to a status "
+             f"token only\n",
+          (_listener_state.as_dict(), _listener_start_console.getvalue()))
+
+    _listener_clock.now_seconds += 5
+    with listener_console():
+        _listener_reads = {
+            path: listener_read(_listener_port, path, _listener_token)
+            for path in ("/api/capacity", "/api/health", "/api/alerts",
+                         "/api/alerts?all=1", "/api/capacity/")}
+    _admin_opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}))
+    with _admin_opener.open(urllib.request.Request(
+            f"http://127.0.0.1:{_listener_agent_port}/api/capacity",
+            headers={"X-Agent-Token": _listener_admin_token}),
+            timeout=10) as _admin_capacity_response:
+        _main_port_capacity = json.loads(_admin_capacity_response.read())
+    _listener_alerts = _listener_reads["/api/alerts"][2].get("alerts", [])
+    check("a status token reads /api/capacity, /api/health and /api/alerts "
+          "on the listener, with ?all=1 and a trailing slash too",
+          {path: answer[0] for path, answer in _listener_reads.items()}
+          == {path: 200 for path in _listener_reads},
+          {path: answer[0] for path, answer in _listener_reads.items()})
+    check("-- capacity as the main port answers it, and every alert as its "
+          "fixed sentence",
+          bool(_main_port_capacity)
+          and sorted(_listener_reads["/api/capacity"][2])
+          == sorted(_main_port_capacity)
+          and any(alert.get("key") == "drive-failed-3"
+                  for alert in _listener_alerts)
+          and all(alert.get("message")
+                  == status_alerts.fixed_sentence_for(alert.get("key"))
+                  for alert in _listener_alerts
+                  + _listener_reads["/api/alerts?all=1"][2].get("alerts",
+                                                                []))
+          and _carries_no_text(_listener_reads["/api/capacity"][2])
+          and _carries_no_text(_listener_reads["/api/health"][2]),
+          (_main_port_capacity, _listener_reads))
+    check("-- each read counts as the token's use",
+          _listener_tokens.list_tokens()[0]["last_used_at"]
+          == int(_listener_clock.now_seconds),
+          _listener_tokens.list_tokens())
+    _listener_response_headers = [answer[1]
+                                  for answer in _listener_reads.values()]
+    check("-- its Server header names no version, and no answer carries an "
+          "Access-Control-* header",
+          all(headers.get("server") == "DroboAgentStatus"
+              and api.VERSION not in headers.get("server", "")
+              and not any(name.startswith("access-control-")
+                          for name in headers)
+              for headers in _listener_response_headers),
+          _listener_response_headers)
+
+    # 60,000 %s after one "?", with no "=": the main port's access-log
+    # scrub once took about 27 seconds over that line, holding the GIL,
+    # so every port and the monitor stalled with it, for a request that
+    # needs no token (found in review, 2026-12-10). It must be answered
+    # and logged at once, while a companion's read still gets through.
+    _percent_run_target = b"/?" + b"%" * 60000
+    _percent_run_received = []
+
+    def _send_percent_run():
+        """GET the page with the long query; keep what came back."""
+        try:
+            with socket.create_connection(
+                    ("127.0.0.1", _listener_agent_port),
+                    timeout=40) as percent_run_socket:
+                percent_run_socket.sendall(
+                    _raw_get(_percent_run_target, b""))
+                _percent_run_received.append(
+                    _read_until_closed(percent_run_socket))
+        except OSError as exc:
+            _percent_run_received.append(repr(exc).encode())
+
+    def _read_during_percent_run():
+        """A companion's read on the listener, or its failure."""
+        try:
+            return listener_read(_listener_port, "/api/health",
+                                 _listener_token)[0]
+        except (OSError, http.client.HTTPException) as exc:
+            return repr(exc)
+
+    _percent_run_console = io.StringIO()
+    with contextlib.redirect_stdout(_percent_run_console):
+        _percent_run_started = time.monotonic()
+        _percent_run_thread = threading.Thread(target=_send_percent_run,
+                                               daemon=True)
+        _percent_run_thread.start()
+        time.sleep(0.3)
+        _status_during_percent_run = _read_during_percent_run()
+        _status_read_seconds = time.monotonic() - _percent_run_started
+        _percent_run_thread.join(40)
+        _percent_run_seconds = time.monotonic() - _percent_run_started
+    _percent_run_answer = (_percent_run_received or [b""])[0]
+    check("a query of 60,000 %s is answered and logged within seconds, and "
+          "a status read on the listener sent meanwhile gets through",
+          _percent_run_answer.startswith(b"HTTP/1.1 200 ")
+          and '"GET /?%%%%' in _percent_run_console.getvalue()
+          and _percent_run_seconds < 5
+          and _status_during_percent_run == 200
+          and _status_read_seconds < 5,
+          (_percent_run_answer[:40], _percent_run_seconds,
+           _status_during_percent_run, _status_read_seconds))
+
+    # Every other path, with the token and without, while every SDK
+    # function that reaches out is a recorder.
+    _listener_swept_paths = [
+        path for path in _GET_ROUTE_HANDLERS
+        if ("GET", path) not in api._STATUS_TOKEN_ROUTES] + [
+        "/", "/api/ping", "/api/nope"]
+    _device_calls_before_listener_sweep = len(_device_calls)
+    _trip_wire_originals = _set_trip_wires(_FUNCTIONS_THAT_REACH_OUT)
+    try:
+        with listener_console():
+            _listener_paths_with_token = {
+                path: listener_read(_listener_port, path, _listener_token)
+                for path in _listener_swept_paths}
+            _listener_paths_without_token = {
+                path: listener_answer(_listener_port, path)
+                for path in _listener_swept_paths}
+    finally:
+        _remove_trip_wires(_FUNCTIONS_THAT_REACH_OUT, _trip_wire_originals)
+    check("every other path is a 404 with a token and a 401 without one -- "
+          "/api/ping, the page, the event stream and the status-token list "
+          "included -- the path is never echoed, and no device is called",
+          all(answer[0] == 404 and answer[2]
+              == {"error": status_listener.ROUTE_NOT_SERVED_MESSAGE}
+              for answer in _listener_paths_with_token.values())
+          and all(answer[0] == 401 and answer[2]
+                  == {"error": status_listener.STATUS_TOKEN_MISSING_MESSAGE}
+                  for answer in _listener_paths_without_token.values())
+          and {"/", "/api/ping", "/api/events", "/api/status-tokens"}
+          <= set(_listener_paths_with_token)
+          and len(_device_calls) == _device_calls_before_listener_sweep,
+          ({path: answer[0]
+            for path, answer in _listener_paths_with_token.items()},
+           {path: answer[0]
+            for path, answer in _listener_paths_without_token.items()}))
+
+    def _listener_world():
+        """Everything a request to the listener let in by mistake could
+        change: its tokens, its monitor's alerts and simulator, and what
+        the main agent's checks watch."""
+        return (sorted((entry["token_id"], entry["token_name"])
+                       for entry in _listener_tokens.list_tokens()),
+                sorted(alert["key"]
+                       for alert in _listener_monitor.active_alerts()),
+                _listener_monitor.driver._write_fault,
+                _what_a_write_would_change())
+
+    _listener_world_before = _listener_world()
+    _device_calls_before_listener_posts = len(_device_calls)
+    _trip_wire_originals = _set_trip_wires(_FUNCTIONS_THAT_REACH_OUT)
+    try:
+        with listener_console():
+            _listener_posts = {
+                path: listener_answer(
+                    _listener_port, path, method="POST",
+                    body=json.dumps(_plausible_bodies.get(path, {})).encode(),
+                    headers={"X-Status-Token": _listener_token,
+                             "Content-Type": "application/json"})
+                for path in sorted(_POST_ROUTE_HANDLERS)
+                + ["/api/mock/reset", "/api/mock/fail/2"]}
+            _listener_other_methods = {
+                method: listener_answer(
+                    _listener_port, "/api/capacity", method=method,
+                    headers={"X-Status-Token": _listener_token,
+                             "Origin": "http://192.0.2.80",
+                             "Access-Control-Request-Method": "GET"})
+                for method in ("PUT", "DELETE", "PATCH", "OPTIONS", "HEAD")}
+    finally:
+        _remove_trip_wires(_FUNCTIONS_THAT_REACH_OUT, _trip_wire_originals)
+    _listener_world_after = _listener_world()
+    check("every POST, and PUT, DELETE, PATCH, OPTIONS and HEAD, is a 405 "
+          "with Allow: GET that closes the connection and sends no "
+          "Access-Control-* header (a CORS preflight fails)",
+          all(status == 405 and headers.get("allow") == "GET"
+              and headers.get("connection") == "close"
+              and not any(name.startswith("access-control-")
+                          for name in headers)
+              for status, headers, _reply
+              in list(_listener_posts.values())
+              + list(_listener_other_methods.values())),
+          ({path: answer[0] for path, answer in _listener_posts.items()},
+           {method: answer[:2]
+            for method, answer in _listener_other_methods.items()}))
+    check("-- and each POST, sent with a body it would act on, changes "
+          "nothing and calls no device",
+          _listener_world_after == _listener_world_before
+          and len(_device_calls) == _device_calls_before_listener_posts,
+          (_listener_world_before[:3], _listener_world_after[:3]))
+
+    _admin_token_headers = {
+        "the admin token alone": {"X-Agent-Token": _listener_admin_token},
+        "the admin token beside a status token": {
+            "X-Agent-Token": _listener_admin_token,
+            "X-Status-Token": _listener_token},
+        "an empty X-Agent-Token beside a status token": {
+            "X-Agent-Token": "", "X-Status-Token": _listener_token},
+        "an X-Device-Token beside a status token": {
+            "X-Device-Token": "a-phone-token",
+            "X-Status-Token": _listener_token},
+    }
+    with listener_console():
+        _admin_token_answers = {
+            name: listener_answer(_listener_port, "/api/health",
+                                  headers=request_headers)
+            for name, request_headers in _admin_token_headers.items()}
+    check("the admin token, or a phone's, is refused (401) even beside a "
+          "good status token, and the refusal never repeats it",
+          all(answer[0] == 401 and answer[2]
+              == {"error": status_listener.ADMIN_TOKEN_REFUSED_MESSAGE}
+              and _listener_admin_token not in json.dumps(answer[2])
+              for answer in _admin_token_answers.values()),
+          {name: answer[0] for name, answer in _admin_token_answers.items()})
+
+    with listener_console() as _url_token_console:
+        _url_token_answers = [
+            listener_read(_listener_port, "/api/capacity?token=abc",
+                          _listener_token),
+            listener_read(_listener_port,
+                          f"/api/alerts?status_token={_listener_token}",
+                          _listener_token),
+            # An escaped name: parse_qs decodes it, so it is refused as
+            # a token; until 2026-12-10 the console printed it whole.
+            listener_read(_listener_port,
+                          f"/api/health?status%5Ftoken={_listener_token}",
+                          _listener_token)]
+    check("a token in the URL is refused (401) even with a good header, "
+          "its name escaped or not, and the console shows no query at all",
+          all(answer[0] == 401 and answer[2]
+              == {"error": status_listener.URL_TOKEN_REFUSED_MESSAGE}
+              for answer in _url_token_answers)
+          and all(f'"GET {path}?<redacted> HTTP/1.1" 401'
+                  in _url_token_console.getvalue()
+                  for path in ("/api/capacity", "/api/alerts",
+                               "/api/health"))
+          and _listener_token not in _url_token_console.getvalue(),
+          ([answer[0] for answer in _url_token_answers],
+           _url_token_console.getvalue().replace(_listener_token,
+                                                 "<the status token>")))
+
+    # The console's scrub stopped at the first double quote or
+    # whitespace in the target, so a token after one was printed whole:
+    # on the 401, and on the 400 http.server gives a request line of
+    # four words (found in the final review, 2026-12-10).
+    _breaks_before_a_url_token = {
+        "a double quote": b'"', "a space": b"a b", "a tab": b"a\tb"}
+    with listener_console() as _broken_target_console:
+        _broken_target_answers = {
+            name: listener_raw_answer(
+                _listener_port, b"/api/capacity?" + break_bytes
+                + b"&status_token=" + _listener_token.encode())
+            for name, break_bytes in _breaks_before_a_url_token.items()}
+    check("-- and a token after a double quote, a space or a tab in the "
+          "target is refused and never printed: the console cuts the "
+          "request line at its query and keeps only the HTTP version",
+          all(answer[0] in (400, 401)
+              for answer in _broken_target_answers.values())
+          and _broken_target_console.getvalue().count(
+              '"GET /api/capacity?<redacted> HTTP/1.1" ')
+          == len(_breaks_before_a_url_token)
+          and _listener_token not in _broken_target_console.getvalue(),
+          ({name: answer[0]
+            for name, answer in _broken_target_answers.items()},
+           _broken_target_console.getvalue().replace(
+               _listener_token, "<the status token>")))
+
+    # That cut began only at a ?, #, ; or %, so a token anywhere else in
+    # the request line was printed whole: after & typed for ?, as a
+    # path segment, or as a word of its own before the version, which
+    # http.server answers with a 400 (found in the final review,
+    # 2026-12-10).
+    with listener_console() as _token_in_path_console:
+        _token_in_path_statuses = {
+            "after & typed for ?": listener_answer(
+                _listener_port,
+                f"/api/capacity&status_token={_listener_token}")[0],
+            "as a path segment, with a good header": listener_read(
+                _listener_port, f"/api/capacity/{_listener_token}",
+                _listener_token)[0],
+            "as a word of its own": listener_raw_answer(
+                _listener_port,
+                b"/api/capacity " + _listener_token.encode())[0],
+        }
+    _token_in_path_lines = [
+        '"GET <redacted> HTTP/1.1" 401 ', '"GET <redacted> HTTP/1.1" 404 ',
+        '"GET /api/capacity <redacted> HTTP/1.1" 400 ']
+    check("-- and a token anywhere else in the request line (after & typed "
+          "for ?, as a path segment, or as a word of its own) is never "
+          "printed: the console prints a target only when its path is one "
+          "of the three routes",
+          _token_in_path_statuses == {
+              "after & typed for ?": 401,
+              "as a path segment, with a good header": 404,
+              "as a word of its own": 400}
+          and all(expected_line in _token_in_path_console.getvalue()
+                  for expected_line in _token_in_path_lines)
+          and _listener_token not in _token_in_path_console.getvalue(),
+          (_token_in_path_statuses,
+           _token_in_path_console.getvalue().replace(
+               _listener_token, "<the status token>")))
+
+    with listener_console() as _odd_listener_console:
+        _odd_listener_answers = {
+            "missing": ("", listener_answer(_listener_port,
+                                            "/api/capacity")),
+            "never issued": ("N" * 43, listener_read(
+                _listener_port, "/api/capacity", "N" * 43)),
+            "4096 characters": ("L" * 4096, listener_read(
+                _listener_port, "/api/capacity", "L" * 4096)),
+            "bytes that are not text": ("\xe9\xff", (None, None) + tuple(
+                listener_raw_answer(_listener_port, b"/api/capacity",
+                                    b"X-Status-Token: \xe9\xff\r\n")[1:])),
+        }
+    check("a status token missing, never issued, 4096 characters long or "
+          "not text at all is a clean 401 that never repeats it",
+          _odd_listener_answers["missing"][1][2]
+          == {"error": status_listener.STATUS_TOKEN_MISSING_MESSAGE}
+          and all(answer[2]
+                  == {"error": status_listener.STATUS_TOKEN_REFUSED_MESSAGE}
+                  and (not presented or presented not in json.dumps(
+                      answer[2]))
+                  for name, (presented, answer)
+                  in _odd_listener_answers.items() if name != "missing")
+          and "Traceback" not in _odd_listener_console.getvalue(),
+          ({name: answer[2] for name, (_presented, answer)
+            in _odd_listener_answers.items() if name != "4096 characters"},
+           _odd_listener_console.getvalue()[-2000:]))
+
+    _listener_used_before_relayed = (
+        _listener_tokens.list_tokens()[0]["last_used_at"])
+    _listener_clock.now_seconds += 5
+    with listener_console() as _relayed_listener_console:
+        _relayed_listener_answers = {
+            header_name: listener_read(_listener_port, "/api/health",
+                                       _listener_token,
+                                       {header_name: header_value})
+            for header_name, header_value in _RELAYED_HEADERS_SENT.items()}
+        _relayed_listener_post = listener_answer(
+            _listener_port, "/api/health", method="POST", body=b"{}",
+            headers={"X-Status-Token": _listener_token, "Via": "1.1 relay"})
+    check("a relayed request is refused (403) on the listener too, a POST "
+          "included, explained once on the console, and it does not count "
+          "as the token's use",
+          all(_is_relayed_refusal(answer[0], answer[2],
+                                  _expected_relayed_label(header_name))
+              for header_name, answer in _relayed_listener_answers.items())
+          and _is_relayed_refusal(_relayed_listener_post[0],
+                                  _relayed_listener_post[2], "Via")
+          and _relayed_listener_console.getvalue().count(
+              "[status-listener] refused a request that came through a "
+              "proxy or tunnel") == 1
+          and _listener_tokens.list_tokens()[0]["last_used_at"]
+          == _listener_used_before_relayed,
+          ({name: answer[0]
+            for name, answer in _relayed_listener_answers.items()},
+           _relayed_listener_post[0],
+           _relayed_listener_console.getvalue()))
+
+    # The main port's smuggling and header-block checks, on the
+    # listener: a status read hidden in a relayed request's body, and a
+    # relay's header after a line Python cannot read as a header.
+    _listener_hidden_read = hidden_get(
+        b"/api/capacity", f"X-Status-Token: {_listener_token}\r\n".encode())
+    _listener_clock.now_seconds += 5
+    with listener_console():
+        _listener_smuggled_answers = {
+            body_framing: answers_on_one_connection(
+                _listener_port, relayed_request_hiding(
+                    b"GET", _listener_hidden_read, body_framing))
+            for body_framing in ("content-length", "chunked")}
+        _listener_malformed_answers = {
+            name: answers_on_one_connection(
+                _listener_port,
+                b"GET /api/capacity HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                + f"X-Status-Token: {_listener_token}\r\n".encode()
+                + header_line + b"X-Forwarded-For: 192.0.2.60\r\n\r\n")
+            for name, header_line in _MALFORMED_HEADER_LINES.items()}
+    check("on the listener too, a relayed request gets one answer and its "
+          "connection is closed, so a status read hidden in its body is "
+          "never served, nor counted as the token's use",
+          all(statuses == [403]
+              and _is_relayed_refusal(403, reply, "X-Forwarded-*")
+              for statuses, reply in _listener_smuggled_answers.values())
+          and _listener_tokens.list_tokens()[0]["last_used_at"]
+          == _listener_used_before_relayed,
+          ({name: answer[0]
+            for name, answer in _listener_smuggled_answers.items()},
+           _listener_tokens.list_tokens()[0]["last_used_at"]))
+    check("-- and a header block that did not parse is a 400 that closes "
+          "the connection, before the token is looked at",
+          all(statuses == [400] and reply
+              == {"error": relayed_requests.MALFORMED_HEADERS_MESSAGE}
+              for statuses, reply
+              in _listener_malformed_answers.values())
+          and _listener_tokens.list_tokens()[0]["last_used_at"]
+          == _listener_used_before_relayed,
+          (_listener_malformed_answers,
+           _listener_tokens.list_tokens()[0]["last_used_at"]))
+
+    with listener_console():
+        _listener_nested_answers = {
+            name: answers_on_one_connection(
+                _listener_port,
+                b"GET /api/capacity HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                + f"X-Status-Token: {_listener_token}\r\n".encode()
+                + header_lines + b"\r\n")
+            for name, header_lines in dict(
+                _NESTED_HEADER_LINES, **{
+                    "a well-formed message/rfc822 read":
+                        b"Content-Type: message/rfc822\r\n"}).items()}
+    check("-- and a multipart/* or message/* request is a 415 that closes "
+          "the connection, before the token is looked at",
+          all(statuses == [415] and reply
+              == {"error": relayed_requests.NESTED_CONTENT_TYPE_MESSAGE}
+              for statuses, reply in _listener_nested_answers.values())
+          and _listener_tokens.list_tokens()[0]["last_used_at"]
+          == _listener_used_before_relayed,
+          (_listener_nested_answers,
+           _listener_tokens.list_tokens()[0]["last_used_at"]))
+
+    # A GET refused before its token is looked at, sent with a body
+    # larger than http.server reads ahead: until 2026-12-10 the body was
+    # left unread, so the socket was reset rather than closed, which on
+    # Windows can cost the client the refusal itself. The main port
+    # reads such a body first, and so does the listener now.
+    _refused_get_body = b"x" * 40000
+    _refused_get_heads = {
+        "relayed (403)": b"X-Forwarded-For: 192.0.2.60\r\n"
+                         + f"X-Status-Token: {_listener_token}\r\n".encode(),
+        "with the admin token (401)": b"X-Agent-Token: admin\r\n",
+    }
+    with listener_console():
+        _refused_get_closes = {
+            name: statuses_and_clean_close(
+                _listener_port,
+                b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                + header_lines + b"Content-Length: %d\r\n\r\n"
+                % len(_refused_get_body) + _refused_get_body)
+            for name, header_lines in _refused_get_heads.items()}
+    check("-- and a GET refused before its token, sent with a 40,000-byte "
+          "body, gets its refusal and a clean close, not a reset",
+          _refused_get_closes == {"relayed (403)": ([403], True),
+                                  "with the admin token (401)": ([401],
+                                                                 True)},
+          _refused_get_closes)
+
+    # http.server refuses some requests before any handler runs, and its
+    # own page repeated the method or the request line the client sent.
+    # And a target urlsplit cannot read (a bracket with no partner)
+    # ended the handler's thread: no answer at all, and a traceback on
+    # the console (found in review, 2026-12-10).
+    _unusable_requests = {
+        "TRACE": b"TRACE /api/capacity HTTP/1.1\r\n",
+        "CONNECT": b"CONNECT 127.0.0.1:7420 HTTP/1.1\r\n",
+        "a made-up method": b"BREWQQ /api/capacity HTTP/1.1\r\n",
+        "a malformed request line": b"GET /api/QQ capacity HTTP/1.1\r\n",
+        "a target that is no URL": b"GET http://[::1/api/QQ HTTP/1.1\r\n",
+    }
+    with listener_console() as _unusable_console:
+        _unusable_answers = {
+            name: answers_on_one_connection(
+                _listener_port, request_line + b"Host: 127.0.0.1\r\n"
+                + f"X-Status-Token: {_listener_token}\r\n\r\n".encode())
+            for name, request_line in _unusable_requests.items()}
+        _relayed_unusable_target = answers_on_one_connection(
+            _listener_port, b"GET http://[::1/api/capacity HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\nVia: 1.1 relay\r\n"
+            + f"X-Status-Token: {_listener_token}\r\n\r\n".encode())
+    check("a method http.server has no handler for (TRACE, CONNECT, a "
+          "made-up one) is a 501, and a malformed request line or a target "
+          "that is no URL a 400: the listener's own JSON, repeating nothing "
+          "sent, closed, and no traceback; a relayed one is still the 403",
+          [answer[0] for answer in _unusable_answers.values()]
+          == [[501], [501], [501], [400], [400]]
+          and "Traceback" not in _unusable_console.getvalue()
+          and _relayed_unusable_target[0] == [403]
+          and _is_relayed_refusal(403, _relayed_unusable_target[1], "Via")
+          and all(reply
+                  == {"error": status_listener.UNUSABLE_REQUEST_MESSAGE}
+                  for _statuses, reply in _unusable_answers.values())
+          and not any(sent_word in json.dumps(reply)
+                      for sent_word in ("TRACE", "CONNECT", "BREWQQ", "QQ")
+                      for _statuses, reply in _unusable_answers.values()),
+          (_unusable_answers, _relayed_unusable_target,
+           _unusable_console.getvalue()[-2000:]))
+
+    # A bound on open connections, so a client on the allow-list that
+    # holds connections open cannot hold a thread for each, unbounded.
+    _held_connections = []
+    try:
+        for _connection_number in range(
+                status_listener.MAX_OPEN_CONNECTIONS):
+            _held_connection = socket.create_connection(
+                ("127.0.0.1", _listener_port), timeout=10)
+            # Nothing is sent: its thread waits for a request line, and
+            # ends quietly when the connection closes.
+            _held_connections.append(_held_connection)
+        with listener_console() as _connection_limit_console:
+            _past_the_limit = bytes_sent_to_client_at(
+                _listener_port, "127.0.0.1", _listener_token)
+    finally:
+        for _held_connection in _held_connections:
+            _held_connection.close()
+
+    def _listener_serves_again():
+        """True once a status read on the listener answers 200."""
+        try:
+            return listener_read(_listener_port, "/api/health",
+                                 _listener_token)[0] == 200
+        except (OSError, http.client.HTTPException):
+            return False
+
+    _served_again = _wait_for(_listener_serves_again, seconds=5)
+    check(f"a connection past {status_listener.MAX_OPEN_CONNECTIONS} open "
+          f"ones is closed with nothing sent, said once on the console, "
+          f"and the listener serves again once they close",
+          _past_the_limit == b"" and _served_again
+          and _connection_limit_console.getvalue().count(
+              "[status-listener] closed a connection at once: "
+              f"{status_listener.MAX_OPEN_CONNECTIONS} are open already")
+          == 1,
+          (_past_the_limit, _served_again,
+           _connection_limit_console.getvalue()))
+
+    with listener_console() as _refused_client_console:
+        _bytes_to_refused_clients = [
+            bytes_sent_to_client_at(_listener_port, source_host,
+                                    _listener_token)
+            for source_host in ("127.0.0.2", "127.0.0.2", "127.0.0.9")]
+        _allowed_by_network = (
+            None if None in _bytes_to_refused_clients
+            else listener_answer(
+                _listener_port, "/api/health",
+                headers={"X-Status-Token": _listener_token},
+                source_address=("127.0.0.5", 0)))
+    if None in _bytes_to_refused_clients:
+        print("  SKIP  this machine cannot send from 127.0.0.2, so a client "
+              "not on the allow-list cannot be tried here")
+    else:
+        check("a client not on the allow-list gets no HTTP at all, and the "
+              "console names its address once however often it tries",
+              _bytes_to_refused_clients == [b"", b"", b""]
+              and _refused_client_console.getvalue().count(
+                  "[status-listener] refused a connection from 127.0.0.2: "
+                  "it is not in status_listener.allowed_clients") == 1
+              and _refused_client_console.getvalue().count(
+                  "refused a connection from 127.0.0.9") == 1,
+              (_bytes_to_refused_clients,
+               _refused_client_console.getvalue()))
+        check("-- while a client inside an allowed network is served",
+              _allowed_by_network[0] == 200, _allowed_by_network[:2])
+
+        # The note about a refused address is printed on serve_forever's
+        # own thread, from verify_request, which socketserver does not
+        # guard: until 2026-12-10 a print that raised there ended
+        # serve_forever, the port still bound and the state still
+        # saying listening (found in review).
+        _failing_consoles = {
+            "a closed pipe": _ConsoleFailingForTheListener(
+                BrokenPipeError(errno.EPIPE, "Broken pipe")),
+            "a full disk": _ConsoleFailingForTheListener(
+                OSError(errno.ENOSPC, "No space left on device")),
+            "a closed file": _ConsoleFailingForTheListener(
+                ValueError("I/O operation on closed file")),
+        }
+        _sent_while_console_fails = {
+            console_name: bytes_sent_while_console_fails(
+                failing_console, _listener_port, stranger_host,
+                _listener_token)
+            for (console_name, failing_console), stranger_host in zip(
+                _failing_consoles.items(),
+                ("127.0.0.20", "127.0.0.21", "127.0.0.22"))}
+        check("a console note that cannot be printed (a closed pipe, a full "
+              "disk, a closed file) still closes on a stranger, and the "
+              "listener goes on serving an allowed client",
+              all(sent == b"" for sent in _sent_while_console_fails.values())
+              and all(console.failed_writes == 1
+                      for console in _failing_consoles.values())
+              and _listener_serves_again()
+              and _companion_listener._serve_thread.is_alive()
+              and _listener_state.as_dict()["listening"] is True,
+              (_sent_while_console_fails,
+               {name: console.failed_writes
+                for name, console in _failing_consoles.items()}))
+
+    _listener_log = "".join(_listener_console_texts)
+    check("the listener's console leaves its 200s out and prints every "
+          "refusal (401, 403, 404, 405), marked as its own, never with the "
+          "status token",
+          '" 200 ' not in _listener_log
+          and all(f'HTTP/1.1" {status} ' in _listener_log
+                  for status in (401, 403, 404, 405))
+          and all(line.startswith("[status-listener] ")
+                  for line in _listener_log.splitlines() if line)
+          and _listener_token not in _listener_log,
+          _listener_log.replace(_listener_token,
+                                "<the status token>")[-3000:])
+
+    # -- a listener that cannot start leaves the agent running -------
+    _port_holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    _port_holder.bind(("127.0.0.1", _held_port))
+    _port_holder.listen(1)
+    _blocked_config = _config_with_listener(
+        _listener_block_with(port=_held_port))
+    _blocked_state = status_listener.ListenerState.from_config(
+        _blocked_config)
+    with listener_console() as _blocked_console:
+        _blocked_listener = status_listener.start_status_listener(
+            _blocked_config, _listener_monitor, _listener_tokens,
+            _blocked_state, retry_seconds=0.2)
+    _blocked_reason = (f"could not listen on 127.0.0.1:{_held_port}: "
+                       f"another program is using that port (trying again "
+                       f"every 0.2 seconds)")
+    check("a listener whose port another program holds does not listen, "
+          "says why, and keeps trying",
+          _blocked_listener is not None
+          and _blocked_state.as_dict()["listening"] is False
+          and _blocked_state.as_dict()["not_listening_reason"]
+          == _blocked_reason
+          and _blocked_console.getvalue()
+          == f"[status-listener] not listening: {_blocked_reason}\n",
+          (_blocked_state.as_dict(), _blocked_console.getvalue()))
+
+    _blocked_agent = api.build_http_server(
+        _config_with_listener(_blocked_config["status_listener"],
+                              port=_blocked_agent_port),
+        _listener_monitor, PhotoStore(_listener_config["photos"]), None,
+        _listener_tokens, _blocked_state)
+    threading.Thread(target=_blocked_agent.serve_forever,
+                     daemon=True).start()
+    _blocked_agent_url = f"http://127.0.0.1:{_blocked_agent_port}"
+    with _admin_opener.open(f"{_blocked_agent_url}/api/ping",
+                            timeout=10) as _blocked_ping:
+        _blocked_ping_status = _blocked_ping.status
+    with _admin_opener.open(urllib.request.Request(
+            f"{_blocked_agent_url}/api/status-tokens",
+            headers={"X-Agent-Token": _listener_admin_token}),
+            timeout=10) as _blocked_tokens_response:
+        _reported_listener = json.loads(
+            _blocked_tokens_response.read()).get("status_listener", {})
+    check("-- while the agent runs on, and GET /api/status-tokens reports "
+          "the listener's state, and why, in exactly six keys",
+          _blocked_ping_status == 200
+          and set(_reported_listener) == _LISTENER_STATE_KEYS
+          and _reported_listener.get("enabled") is True
+          and _reported_listener.get("listening") is False
+          and _reported_listener.get("bind") == "127.0.0.1"
+          and _reported_listener.get("port") == _held_port
+          and _reported_listener.get("allowed_clients") == ["127.0.0.1"]
+          and _reported_listener.get("not_listening_reason")
+          == _blocked_reason,
+          (_blocked_ping_status, _reported_listener))
+
+    with listener_console() as _unblocked_console:
+        _port_holder.close()
+        _listener_up_again = _wait_for(
+            lambda: _blocked_state.as_dict()["listening"], seconds=5)
+    _unblocked_read = listener_read(_held_port, "/api/health",
+                                    _listener_token)
+    check("-- and once the port is free it listens, says so, and answers",
+          _listener_up_again and _unblocked_read[0] == 200
+          and f"[status-listener] listening on 127.0.0.1:{_held_port} "
+              f"for 1 allowed client address(es)"
+          in _unblocked_console.getvalue()
+          and "tries)" in _unblocked_console.getvalue(),
+          (_blocked_state.as_dict(), _unblocked_console.getvalue()))
+
+    # A companion's idle keep-alive connection, left open across stop():
+    # its thread waits up to LISTENER_REQUEST_TIMEOUT_SECONDS for a next
+    # request that never comes, and stopping the agent must not wait
+    # with it.
+    _idle_companion = http.client.HTTPConnection("127.0.0.1", _held_port,
+                                                 timeout=10)
+    try:
+        _idle_companion.request("GET", "/api/health",
+                                headers={"X-Status-Token": _listener_token})
+        _idle_companion.getresponse().read()
+        _stop_started = time.monotonic()
+        _blocked_listener.stop()
+        _stop_seconds = time.monotonic() - _stop_started
+    finally:
+        _idle_companion.close()
+    try:
+        socket.create_connection(("127.0.0.1", _held_port), timeout=5).close()
+        _stopped_port_refuses = False
+    except OSError:
+        _stopped_port_refuses = True
+    check("stop() closes the listener's port and ends its retry thread, "
+          "without waiting for a companion's idle connection",
+          _stopped_port_refuses
+          and not _blocked_listener._retry_thread.is_alive()
+          and _blocked_state.as_dict()["listening"] is False
+          and _stop_seconds < status_listener.STOP_JOIN_SECONDS,
+          (_stopped_port_refuses, _blocked_state.as_dict(), _stop_seconds))
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _probe:
+            _probe.bind(("10.255.255.254", 0))
+        _machine_has_test_address = True
+    except OSError:
+        _machine_has_test_address = False
+    if _machine_has_test_address:
+        print("  SKIP  this machine has the address 10.255.255.254, so a "
+              "listener on an address it lacks cannot be tried here")
+    else:
+        _absent_config = _config_with_listener(_listener_block_with(
+            bind="10.255.255.254", allowed_clients=["10.255.255.1"]))
+        _absent_state = status_listener.ListenerState.from_config(
+            _absent_config)
+        with listener_console():
+            _absent_listener = status_listener.start_status_listener(
+                _absent_config, _listener_monitor, _listener_tokens,
+                _absent_state, retry_seconds=0.2)
+        _absent_reason = _absent_state.as_dict()["not_listening_reason"]
+        if _absent_listener is not None:
+            _absent_listener.stop()
+        check("a listener bound to an address this PC does not have says so, "
+              "and how to keep the address from changing",
+              _absent_listener is not None
+              and "this PC does not have the address 10.255.255.254 right "
+                  "now" in (_absent_reason or "")
+              and "DHCP reservation" in (_absent_reason or ""),
+              _absent_reason)
+
+    _listener_imports = _imported_modules(status_listener)
+    _device_calls_before_listener_guard = len(_device_calls)
+    _trip_wire_originals = _set_trip_wires(_guarded_functions)
+    try:
+        with listener_console():
+            _guarded_listener_statuses = [
+                listener_read(_listener_port, path, _listener_token)[0]
+                for path in ("/api/capacity", "/api/health", "/api/alerts",
+                             "/api/alerts?all=1")]
+    finally:
+        _remove_trip_wires(_guarded_functions, _trip_wire_originals)
+    check("guard: the listener serves exactly the status token's routes, "
+          "imports nothing that reaches a Drobo, the network, a save or "
+          "api, and reading it calls no device and saves nothing",
+          {("GET", path) for path in status_listener.LISTENER_ROUTES}
+          == api._STATUS_TOKEN_ROUTES
+          and _listener_imports
+          == {"__future__", "dataclasses", "errno", "http.server",
+              "ipaddress", "json", "os", "threading", "urllib.parse",
+              ".relayed_requests", ".status_alerts"}
+          and _guarded_listener_statuses == [200] * 4
+          and len(_device_calls) == _device_calls_before_listener_guard,
+          (sorted(_listener_imports), _guarded_listener_statuses,
+           _device_calls[_device_calls_before_listener_guard:]))
+
+    _companion_doc_sections = documented_sections(_companion_doc)
+    _documented_listener_settings = set(table_keys(
+        _companion_doc_sections.get("### Listener settings", "")))
+    _documented_listener_state = set(table_keys(
+        _companion_doc_sections.get("### Listener state", "")))
+    check("docs/companion-services.md lists exactly the listener's settings "
+          "and the keys of the state GET /api/status-tokens reports",
+          _documented_listener_settings
+          == {f"status_listener.{key}"
+              for key in config.DEFAULTS["status_listener"]}
+          and _documented_listener_state
+          == {f"status_listener.{key}" for key in _LISTENER_STATE_KEYS}
+          and set(_reported_listener) == _LISTENER_STATE_KEYS,
+          (sorted(_documented_listener_settings),
+           sorted(_documented_listener_state)))
+finally:
+    for _started_listener in (_companion_listener, _blocked_listener):
+        if _started_listener is not None:
+            _started_listener.stop()
+    for _started_server in (_listener_main_server, _blocked_agent):
+        if _started_server is not None:
+            _started_server.shutdown()
+            _started_server.server_close()
+    if _port_holder is not None:
+        _port_holder.close()
+    _listener_monitor.stop()
 
 print("\n" + ("ALL PASS" if not failures
               else f"{len(failures)} FAILURES: {failures}"))

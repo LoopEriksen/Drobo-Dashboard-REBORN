@@ -1,5 +1,5 @@
 # Drobo Dashboard REBORN — roadmap
-_Last updated: 2026-12-06_
+_Last updated: 2026-12-10_
 
 **This is how we develop the software.** When work drifts or a decision feels
 unclear, come back here first. The phases below are the maintainer's, recorded
@@ -211,7 +211,7 @@ the same commit.
 | Create and delete a share | **Built, unverified** | See Working on now. |
 | Back up the Drobo to an external drive | **Built, unverified** | Plans the copy, asks for confirmation, then copies with robocopy, with bounded retries and progress, only on a separate explicit call. Nothing in it speaks the Drobo's protocol: it copies between two folders, and its own test suite runs a real copy end to end on the Windows runner on every push (52 checks there). What has never been recorded is a copy from a real Drobo share, the source it is built for, let alone a whole array. Graded Working here until 2026-10-29, while `docs/capabilities.md` said Built, unverified, a split left by the 88bedd2 merge; settled as Built, unverified, because Working means working against the real 5N. See Working on now. |
 | Photo upload service for a future phone app | **Dormant** | Pairing by QR code, duplicate detection by hash before any bytes move, resumable chunked upload for long videos — all three covered by tests against a running agent, including the attempts to write outside the target folder. Capture dates survive a resume as well — the test resumes without resending the date and still finds the video filed under it; only setting the stored file's own timestamp is untested. Pairing hands the phone a one-time code, which it trades for a token of its own that opens the photo-upload routes and nothing else, and the PC can list and revoke paired phones. Until 2026-11-05 pairing handed out the agent's admin token itself, which would have let a paired phone do everything the dashboard can, deleting shares included; nothing used pairing yet. No phone app is planned for it since Phases 3-4 moved (2026-12-06); kept and tested. |
-| Read-only status for companion services | **Dormant** | A status token the admin issues and revokes, sent as `X-Status-Token`, that reads the Drobo's real capacity, pack health and current alerts and nothing else, never in a URL and never a write. Waits for a companion; the first is Drobo Pic REBORN (2026-12-06). See [`docs/companion-services.md`](docs/companion-services.md). |
+| Read-only status for companion services | **Dormant** | A status token the admin issues and revokes, sent as `X-Status-Token`, that reads the Drobo's real capacity, pack health and current alerts and nothing else, never in a URL and never a write; since 2026-12-10 it reads each alert as a fixed sentence, so no serial or address reaches a companion, and the Windows app's Tools tab issues, lists and revokes tokens. A companion on another machine reads from a separate status-only listener, off by default, that lets in only the private addresses listed, so the agent itself stays on `127.0.0.1`; both ports refuse a request a proxy or tunnel relayed. Tested offline only. Waits for a companion; the first is Drobo Pic REBORN (2026-12-06). See [`docs/companion-services.md`](docs/companion-services.md). |
 | Drobo-to-Drobo replication status | **Dormant** | Reports "not configured" honestly. Needs a second Drobo to do anything at all. |
 | Update check | **Dormant** | On demand only, never automatic, and off until a release address is configured. Verifies a checksum. The Windows app shows the answer on its Preferences panel; the Start Menu "Check for Updates" shortcut the installer creates is the only way to ask for one deliberately. That shortcut failed in every installed copy from 2026-09-02 until its fix on 2026-09-26, and the fix was proven in the elevated installer run of 2026-10-08, which ran the installed shortcut (see Working on now). Since 2026-11-20, while it is off, the shortcut and the app's Updates card name the Releases page, where every version is published. |
 | Windows installer | **Working** | Installs for all users into Program Files, bundles its own Python so nothing needs installing first, adds Start Menu and Uninstall entries, and upgrades in place keeping settings. The lifecycle test ran from an administrator shell against the all-users package on 2026-09-18 (53 checks) and again on 2026-09-21 with its upgrade leg (64 checks, all passing): install, launch of the installed copy against the simulated Drobo, removal, and then a 1.1.0 install upgraded in place by a 1.1.1 build, with the planted user settings surviving both the upgrade and the final uninstall. Neither run exercised the "Check for Updates" shortcut; the checks that do were added on 2026-09-26 and first ran on 2026-10-08, from an administrator shell against the .NET 10 build of 1.1.0 with the upgrade leg (70 checks, all passing, the shortcut included). Since 2026-11-05 a CI workflow runs the same test on a fresh Windows runner on every change to the installer or to what it carries (the app, the agent, the SDK); its first runs, against 1.2.0 with the upgrade leg, passed all 72 checks, among them the new one that `LICENSE` reaches the program folder, and so did the run recorded for release 1.2.0, on commit 1483daf the same day (72 checks, exit 0). That run was on GitHub's runner, not a PC: no run on a tester's own PC has been recorded for 1.2.0. |
@@ -769,6 +769,14 @@ serve TLS for the remote case.
 
 The photo project's own route from away reaches only its server and is not
 this phase (2026-12-06).
+
+Since 2026-12-10 the status listener for companions refuses Tailscale's
+address ranges (`100.64.0.0/10` and all of IPv6), and both of the agent's
+ports refuse a request that Tailscale serve or Funnel relayed, by the
+headers it adds (`X-Forwarded-*`, `Tailscale-*`), names taken from its
+published behaviour and not yet checked against a capture. When this
+phase starts, it decides how the phone
+reaches the agent over a tailnet without loosening either.
 
 ---
 

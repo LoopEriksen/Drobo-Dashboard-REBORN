@@ -1694,7 +1694,7 @@
                                     <!-- Locked state: the login row -->
                                     <StackPanel x:Name="AdvancedLocked">
                                         <TextBlock TextWrapping="Wrap" FontSize="13" Margin="0,0,0,10"
-                                                   Text="Change settings on the Drobo: light brightness, drive spin-down, and who can open each share. Sign in as the Drobo administrator to unlock these, as in the original Dashboard."/>
+                                                   Text="Change settings on the Drobo: light brightness, drive spin-down, and who can open each share. Issue and revoke status tokens for companion services. Sign in as the Drobo administrator to unlock these, as in the original Dashboard."/>
                                         <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto"/>
@@ -1729,7 +1729,7 @@
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
                                             <TextBlock Grid.Column="0" Style="{StaticResource Label}" FontSize="12" VerticalAlignment="Center"
-                                                       Text="Signed in as administrator. Every change below is sent to the Drobo and then read back to confirm it took."/>
+                                                       Text="Signed in as administrator. Every change to the Drobo below is sent to it and then read back to confirm it took."/>
                                             <Button Grid.Column="1" Content="Lock" Style="{StaticResource SecondaryButton}" Padding="10,3" Click="AdminLock_Click"/>
                                         </Grid>
 
@@ -1781,7 +1781,7 @@
                                         </Border>
 
                                         <!-- Share access -->
-                                        <Border Background="#0D1116" BorderBrush="#262E37" BorderThickness="1" CornerRadius="3" Padding="12,10">
+                                        <Border Background="#0D1116" BorderBrush="#262E37" BorderThickness="1" CornerRadius="3" Padding="12,10" Margin="0,0,0,8">
                                             <StackPanel>
                                                 <TextBlock Text="WHO CAN OPEN EACH SHARE" Style="{StaticResource Label}" Margin="0,0,0,6"/>
                                                 <StackPanel Orientation="Horizontal">
@@ -1810,6 +1810,120 @@
                                                            Text="{x:Static local:TesterNotes.ShareAccessNote}"/>
                                                 <local:CopyableText x:Name="AccessResult" Style="{StaticResource CopyableLabel}" FontSize="12" FontFamily="Consolas"
                                                                     TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <!-- Status tokens for companion services. Not a Drobo write:
+                                             a status token belongs to the agent on this PC, and lets
+                                             another program on the owner's own network (a photo server,
+                                             say) read the Drobo's capacity, rebuild state and alerts
+                                             without ever holding the admin token, which opens
+                                             everything. Behind this sign-in because it hands out a
+                                             credential, as the other admin acts here change things.
+                                             The token is shown once (the agent keeps only a digest)
+                                             and is put away on Lock, on a change of Drobo, on every
+                                             reload of the card, when the window is hidden to the tray
+                                             and when that token is revoked: a secret belongs on screen
+                                             only while it is being copied. See StatusTokenText.cs and
+                                             docs/companion-services.md. -->
+                                        <Border Background="#0D1116" BorderBrush="#262E37" BorderThickness="1" CornerRadius="3" Padding="12,10">
+                                            <StackPanel>
+                                                <Grid Margin="0,0,0,6">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock Grid.Column="0" Text="COMPANION SERVICES: STATUS TOKENS" Style="{StaticResource Label}"
+                                                               VerticalAlignment="Center"/>
+                                                    <Button x:Name="StatusTokensRefreshBtn" Grid.Column="1" Content="Refresh"
+                                                            Style="{StaticResource SecondaryButton}" Padding="10,3" Click="StatusTokensRefreshBtn_Click"/>
+                                                </Grid>
+                                                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#8B93A1" Margin="0,0,0,8"
+                                                           Text="A companion service is another program on your own network, such as a photo server. A status token lets it read the Drobo's capacity, rebuild state and alerts, and nothing else. Issue one per companion; revoke it to shut that companion out at once. Status tokens belong to the agent on this PC: issuing or revoking one sends nothing to the Drobo."/>
+
+                                                <!-- What the agent says about its status listener, the
+                                                     separate port a companion on another machine reads
+                                                     from. Collapsed when an older agent does not say. -->
+                                                <local:CopyableText x:Name="StatusListenerText" Style="{StaticResource CopyableLabel}" FontSize="11"
+                                                                    FontFamily="Consolas" TextWrapping="Wrap" Margin="0,0,0,8" Visibility="Collapsed"/>
+
+                                                <StackPanel Orientation="Horizontal">
+                                                    <TextBlock Text="NAME" Style="{StaticResource Label}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                    <TextBox x:Name="StatusTokenNameBox" Width="200"
+                                                             Background="#0D1116" Foreground="#E6EBF0" BorderBrush="#262E37"
+                                                             Padding="6,4" VerticalContentAlignment="Center"/>
+                                                    <Button x:Name="StatusTokenIssueBtn" Content="Issue token" Style="{StaticResource PrimaryButton}"
+                                                            Padding="12,4" Margin="14,0,0,0" Click="StatusTokenIssueBtn_Click"/>
+                                                </StackPanel>
+
+                                                <!-- The token just issued, the one time it is shown. Amber,
+                                                     as a note is: nothing is wrong, but it will not come
+                                                     back. Every copy of it, the button, Ctrl+C and the
+                                                     right-click menu alike, goes through the copy that asks
+                                                     Windows to keep it out of clipboard history. -->
+                                                <Border x:Name="StatusTokenShownPanel" Background="#2E2311" CornerRadius="3" Padding="10,8"
+                                                        Margin="0,8,0,0" Visibility="Collapsed">
+                                                    <StackPanel>
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <local:CopyableText x:Name="StatusTokenShownText" Grid.Column="0" FontFamily="Consolas" FontSize="13"
+                                                                                Foreground="#E9C98A" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                                            <Button x:Name="StatusTokenCopyBtn" Grid.Column="1" Content="Copy"
+                                                                    Style="{StaticResource SecondaryButton}" Padding="10,3" Margin="10,0,0,0"
+                                                                    VerticalAlignment="Center" Click="StatusTokenCopyBtn_Click"/>
+                                                        </Grid>
+                                                        <TextBlock TextWrapping="Wrap" FontSize="11" Foreground="#E9C98A" Margin="0,6,0,0"
+                                                                   Text="{x:Static local:StatusTokenText.ShownOnceSentence}"/>
+                                                    </StackPanel>
+                                                </Border>
+
+                                                <local:CopyableText x:Name="StatusTokensError" FontFamily="Consolas" FontSize="11"
+                                                                    Foreground="#E9C98A" TextWrapping="Wrap" Margin="0,8,0,0" Visibility="Collapsed"/>
+
+                                                <TextBlock x:Name="StatusTokensEmpty" FontFamily="Consolas" FontSize="12" Foreground="#6B7683"
+                                                           Margin="0,8,0,0" Text="No status tokens issued." Visibility="Collapsed"/>
+
+                                                <ItemsControl x:Name="StatusTokensList" Margin="0,8,0,0">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Border Background="#0D1116" BorderBrush="#262E37" BorderThickness="1"
+                                                                    CornerRadius="3" Padding="10,8" Margin="0,0,0,6">
+                                                                <Grid>
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="*"/>
+                                                                        <ColumnDefinition Width="Auto"/>
+                                                                    </Grid.ColumnDefinitions>
+                                                                    <StackPanel Grid.Column="0">
+                                                                        <TextBlock Text="{Binding TokenName}" FontSize="13" FontWeight="SemiBold"
+                                                                                   TextWrapping="Wrap"/>
+                                                                        <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                                                            <TextBlock FontFamily="Consolas" FontSize="11" Foreground="#6B7683"
+                                                                                       Text="{Binding IssuedText, StringFormat='issued: {0}'}"/>
+                                                                            <TextBlock FontFamily="Consolas" FontSize="11" Foreground="#6B7683" Margin="14,0,0,0"
+                                                                                       Text="{Binding LastUsedText, StringFormat='last used: {0}'}"/>
+                                                                        </StackPanel>
+                                                                    </StackPanel>
+                                                                    <!-- Asks first (StatusTokenText.RevokeQuestion):
+                                                                         a revoke cannot be undone, and the companion
+                                                                         using the token is shut out at once. A screen
+                                                                         reader hears which token each row's button
+                                                                         revokes (TokenListing.RevokeButtonName). -->
+                                                                    <Button Grid.Column="1" Content="Revoke…" Style="{StaticResource DangerOutlineButton}"
+                                                                            Padding="10,3" VerticalAlignment="Center" Tag="{Binding}"
+                                                                            AutomationProperties.Name="{Binding RevokeButtonName}"
+                                                                            Click="StatusTokenRevokeBtn_Click"/>
+                                                                </Grid>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+
+                                                <!-- What the last issue, copy or revoke came back with. -->
+                                                <local:CopyableText x:Name="StatusTokensResult" Style="{StaticResource CopyableLabel}" FontSize="12"
+                                                                    FontFamily="Consolas" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
                                             </StackPanel>
                                         </Border>
                                     </StackPanel>

@@ -16,6 +16,20 @@ of its own, as  X-Status-Token, which opens the three routes marked
 (status) below and nothing else, and is never accepted in the URL; see
 status_tokens.py and docs/companion-services.md.
 
+A request that carries a header a reverse proxy, a CDN or a tunnel adds
+(Forwarded, X-Forwarded-*, Via and the others relayed_requests.py
+lists) is refused with a 403 before any route runs, the two open ones
+included: a tunnel client on this PC connects from 127.0.0.1, and those
+headers are the one sign that a request came from somewhere else. The
+connection is closed after that refusal, and a request whose header
+block did not parse to its end is refused (400) the same way, so
+neither a second request hidden in a body nor a header hidden after a
+malformed line gets past the check. A status token reads each alert's
+message as a fixed sentence (status_alerts.py), and GET
+/api/status-tokens also reports the status listener, the separate
+companion-only listener status_listener.py runs when config.json
+switches it on.
+
     GET  /                      the web dashboard (no auth - it holds no
                                  data)
     GET  /api/ping              liveness + agent version (no auth)
@@ -206,8 +220,9 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.etree import ElementTree
 
-from . import (backup, drivers, notify, pairing, qr, selection,
-               status_tokens, tester_notes, updates, webui)
+from . import (backup, drivers, notify, pairing, qr, relayed_requests,
+               selection, status_alerts, status_listener, status_tokens,
+               tester_notes, updates, webui)
 from drobo_nasd import shares as nasd_shares
 from drobo_nasd import (config_cmd, discovery, droboapps, drobosync, esatm,
                         identify as nasd_identify, netcheck, sharewrite)
@@ -248,6 +263,12 @@ SSE_KEEPALIVE_SECONDS = 15
 #: rather than by the body reader's bare byte count.
 SINGLE_UPLOAD_SLACK_BYTES = 1024
 
+#: The 400's "error" for a request target that cannot be read as a URL
+#: (_split_request_url). It names nothing the client sent.
+UNREADABLE_TARGET_MESSAGE = (
+    "refused: this request's target could not be read as a URL; send a "
+    "path such as /api/status")
+
 #: The only (method, path) pairs a paired phone's X-Device-Token opens:
 #: what photo backup needs, and nothing that reads or changes the
 #: Drobo, rebuilds the library's index, or manages pairing. On every
@@ -273,10 +294,10 @@ _DEVICE_TOKEN_ROUTES = frozenset({
 #: what is left out and why: each other route either adds identity in
 #: every answer (the Drobo's serial and address, every drive's serial)
 #: or nothing a companion needs, or reaches a device, the network, the
-#: photo library, pairing or the agent's settings. The alerts are not
-#: free of identity either: the "unreachable" message ends with the
-#: driver's own error, which can name serials, a Drobo's name,
-#: addresses and MAC addresses, and that page says so.
+#: photo library, pairing or the agent's settings. A status token reads
+#: each alert's message as a fixed sentence (status_alerts.py), never
+#: the owner's text, which can name serials, a Drobo's name, addresses
+#: and MAC addresses, so no route it opens carries identity.
 _STATUS_TOKEN_ROUTES = frozenset({
     ("GET", "/api/capacity"),
     ("GET", "/api/health"),
@@ -534,6 +555,21 @@ def _app_action_message(name: str, action: str, read_back: dict | None,
             f"refresh the list shortly.")
 
 
+def _value_scrubbed_when_secret(parameter_match: re.Match) -> str:
+    """
+    One escaped name=value pair from a logged URL, its value replaced
+    by <redacted> when the name, decoded as parse_qs decodes it, is a
+    token's or a pairing code's (_ApiRequestHandler._SECRET_IN_URL's
+    rule); otherwise unchanged.
+    """
+    separator, escaped_name = parameter_match.group(1, 2)
+    decoded_name = urllib.parse.unquote_plus(escaped_name).lower()
+    if not (decoded_name.endswith("token")
+            or decoded_name in ("pair", "code")):
+        return parameter_match.group(0)
+    return f"{separator}{escaped_name}=<redacted>"
+
+
 class _ApiRequestHandler(BaseHTTPRequestHandler):
     """
     One HTTP request to the agent: authenticate it, route it, answer it.
@@ -542,9 +578,10 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
     HTTP/1.1 keep-alive one handler answers each request on that
     connection in turn. So whatever has to outlive a connection lives
     on the class, not on the instance: the monitor, photo store, paired
-    phones, status tokens and token that build_http_server() injects,
-    and the caches and locks that keep repeated requests from turning
-    into repeated connections to a device that tires easily.
+    phones, status tokens, the status listener's state and token that
+    build_http_server() injects, and the caches and locks that keep
+    repeated requests from turning into repeated connections to a
+    device that tires easily.
     Per-request state may live on the instance only if do_GET/do_POST
     reset it before anything reads it, as _split_request_url does for
     `query_params` and `answered_for_status_token`; anything set on
@@ -613,12 +650,23 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
     photo_store = None
     paired_devices = None
     issued_status_tokens = None
+    status_listener_state = None
     token = ""
+
+    # Whether the console has had its one line about a relayed request
+    # (_send_relayed_refusal), with the lock that makes "once" hold
+    # when two arrive together. Per process, like the rest of the class.
+    _relayed_refusal_explained = threading.Event()
+    _relayed_refusal_lock = threading.Lock()
 
     # Per request: whether this request was let in by a companion's
     # status token, so log_request can leave its routine 200 out of the
-    # console. Reset by _split_request_url; False here for an answer
-    # logged before any request line was read.
+    # console and _serve_alerts can answer with fixed sentences. True
+    # only when the admin token did NOT let it in (_request_authorised
+    # tries that first), so the admin's own requests keep the full text
+    # even with a status token riding along. Reset by
+    # _split_request_url; False here for an answer logged before any
+    # request line was read.
     answered_for_status_token = False
 
     # -- plumbing ------------------------------------------------------
@@ -629,6 +677,32 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
     #: ?code=). Scrubbed before anything is printed: see log_message.
     _SECRET_IN_URL = re.compile(
         r"([?&#;](?:[\w-]*token|pair|code)=)[^&\s\"#]*", re.I)
+
+    #: A parameter whose name holds a %-escape ("status%5Ftoken",
+    #: "%74oken"). _SECRET_IN_URL cannot read such a name, but parse_qs
+    #: decodes it, so a route reads it as the name it spells: until
+    #: 2026-12-10 /api/events?%74oken=... was let in with the admin
+    #: token and printed it whole. _scrubbed_url decodes each such name
+    #: and scrubs the value when the name is a secret's.
+    #:
+    #: The "%" is found by a lookahead, and the name is then one run of
+    #: name characters: linear time. The first form, "name, %, name",
+    #: tried every place a run of %s could split, which is quadratic in
+    #: the length of the run; every access-log line passes through
+    #: here, and Python's re holds the GIL, so `GET /?` and 60,000 %s
+    #: with no "=" stalled the whole agent, the companion listener and
+    #: the monitor included, for about 27 seconds a request, with no
+    #: token needed (found in review, 2026-12-10).
+    _ESCAPED_PARAMETER_IN_URL = re.compile(
+        r"([?&#;])(?=[^=&\s\"#;?]*%)([^=&\s\"#;?]*)=[^&\s\"#]*")
+
+    @classmethod
+    def _scrubbed_url(cls, line: str) -> str:
+        """`line` with every token or pairing code in a URL replaced by
+        <redacted>, its parameter's name written plainly or escaped."""
+        line = cls._SECRET_IN_URL.sub(r"\1<redacted>", line)
+        return cls._ESCAPED_PARAMETER_IN_URL.sub(
+            _value_scrubbed_when_secret, line)
 
     def log_request(self, code="-", size="-") -> None:
         """
@@ -662,9 +736,10 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, message_format: str, *args) -> None:
         """
         A quieter access log than http.server's, with any token or
-        pairing code in the URL scrubbed out. Every line passes through
-        here, errors included; log_request leaves out the event
-        stream's routine 200.
+        pairing code in the URL scrubbed out and every control
+        character escaped. Every line passes through here, errors
+        included; log_request leaves out the event stream's routine
+        200.
         """
         # The access log prints the whole request line, query string
         # included, and a token still reaches us in the URL: /api/events
@@ -683,8 +758,15 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         # sends, but a hand-made request can carry it, and so can
         # ?code=. A claim's body, where the code belongs, is never
         # printed at all.
-        line = self._SECRET_IN_URL.sub(r"\1<redacted>",
-                                       message_format % args)
+        #
+        # Then every control character is escaped: a request line is
+        # whatever the client sent, http.server's own escaping lives in
+        # the log_message this replaces, and until 2026-12-10 an escape
+        # sequence in a request line reached the console raw, able to
+        # drive the terminal testers copy from (found in review). The
+        # status listener prints through the same function.
+        line = status_listener.escaped_for_console(
+            self._scrubbed_url(message_format % args))
         print(f"[api] {self.address_string()} {line}", flush=True)
 
     def _authorised(self, query_params: dict, *,
@@ -705,8 +787,9 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         would be enough to fire /api/backup/start with mirror on, or
         /api/shares/delete. A cross-site fetch() *can* set the header,
         but then it is a preflighted request -- and this handler
-        answers no OPTIONS and sends no Access-Control-* headers, so
-        the preflight fails and the real request is never sent.
+        refuses every OPTIONS (_answer_other_method) and sends no
+        Access-Control-* headers, so the preflight fails and the real
+        request is never sent.
         Header-only is therefore the whole fix.
         """
         supplied_token = self.headers.get("X-Agent-Token", "")
@@ -785,6 +868,62 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
             {"error": self._refusal_message(query_params, method, path)},
             401)
 
+    def _send_relayed_refusal(self, header_label: str) -> None:
+        """
+        The 403 for a request that came through a proxy or tunnel (see
+        relayed_requests.py for why the headers are the sign), with
+        "reason": "relayed_request". The console gets one line saying
+        so, the first time in a run; later ones show only as 403 lines
+        in the access log, so a tunnel left running cannot flood it.
+
+        The connection is closed after it. Left open, whatever followed
+        the refused request was read as the next one: a relay that
+        forwards a body and reuses its connection could put a second
+        request inside the first one's body, and that one, carrying no
+        relay header of its own, reached its route (found in review,
+        2026-12-10, with GET /api/ping hidden in a relayed GET /).
+        """
+        with self._relayed_refusal_lock:
+            first_refusal = not self._relayed_refusal_explained.is_set()
+            self._relayed_refusal_explained.set()
+        if first_refusal:
+            print(f"[api] refused a request that came through a proxy or "
+                  f"tunnel (the {header_label} header): the agent must "
+                  f"never be published through one. Later refusals show "
+                  f"only as 403 lines.", flush=True)
+        return self._send_json(
+            {"error": relayed_requests.relayed_refusal_message(header_label),
+             "reason": relayed_requests.RELAYED_REQUEST_REASON}, 403,
+            closing=True)
+
+    def _refused_before_any_route(self) -> bool:
+        """
+        Answer, and return True for, a request no route may see: one
+        whose header block did not parse to its end (400), one of a
+        multipart/* or message/* content type (415), or one a proxy or
+        tunnel relayed (403, _send_relayed_refusal). A body sent with it
+        is read and dropped first (_drain_request_body's reason), and
+        the connection is closed after the answer.
+
+        The header block comes first because a relay's header after a
+        line Python cannot read as a header is not a header to the
+        relayed check at all (relayed_requests.header_block_refusal).
+        """
+        header_block_refusal = relayed_requests.header_block_refusal(
+            self.headers)
+        if header_block_refusal is not None:
+            refusal_status, refusal_message = header_block_refusal
+            self._drain_request_body()
+            self._send_json({"error": refusal_message}, refusal_status,
+                            closing=True)
+            return True
+        relayed_header = relayed_requests.relayed_header_label(self.headers)
+        if relayed_header is None:
+            return False
+        self._drain_request_body()
+        self._send_relayed_refusal(relayed_header)
+        return True
+
     def _refusal_message(self, query_params: dict, method: str,
                          path: str) -> str:
         """
@@ -833,19 +972,26 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
                 "and /api/alerts only; everything else needs the "
                 "X-Agent-Token")
 
-    def _send_json(self, payload, status: int = 200) -> None:
+    def _send_json(self, payload, status: int = 200,
+                   closing: bool = False) -> None:
         """
         Answer with `payload` as indented JSON. Marked no-store because
         these answers are live readings: a browser serving a stored copy
-        back would show a state the Drobo is no longer in.
+        back would show a state the Drobo is no longer in. `closing`
+        sends Connection: close, which also tells http.server to read no
+        further request on this connection. A HEAD, refused before any
+        route (_answer_other_method), gets the headers only.
         """
         body = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if closing:
+            self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _send_text(self, text: str, status: int = 200,
                    content_type: str = "text/plain",
@@ -975,20 +1121,40 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001 - the answer is 401 regardless
             pass
 
-    def _split_request_url(self) -> str:
+    def _split_request_url(self) -> str | None:
         """
         The request's path, without a trailing slash, after storing its
-        query string in self.query_params for the route to read.
+        query string in self.query_params for the route to read; None,
+        with no query stored, for a target that cannot be read as a URL
+        at all (urlparse raises ValueError for one such as
+        http://[::1/api/status, a bracket with no partner). Until
+        2026-12-10 that ValueError ended the handler's thread: the
+        client got no answer, the console a traceback, and a relayed
+        request with such a target no 403.
 
-        Also where the per-request state starts again: do_GET and
-        do_POST both call this first, and on a keep-alive connection a
+        Also where the per-request state starts again: every do_*
+        method calls this first, and on a keep-alive connection a
         companion's status read must not leave the next request, which
         may be anyone's, out of the access log.
         """
         self.answered_for_status_token = False
-        parsed_url = urllib.parse.urlparse(self.path)
+        self.query_params = {}
+        try:
+            parsed_url = urllib.parse.urlparse(self.path)
+        except ValueError:
+            return None
         self.query_params = urllib.parse.parse_qs(parsed_url.query)
         return parsed_url.path.rstrip("/") or "/"
+
+    def _send_unreadable_target(self) -> None:
+        """
+        The 400 for a request target that is no URL
+        (_split_request_url), its body read and dropped first and its
+        connection closed. It names nothing the client sent.
+        """
+        self._drain_request_body()
+        return self._send_json({"error": UNREADABLE_TARGET_MESSAGE}, 400,
+                               closing=True)
 
     def _query_value(self, name: str, default: str = "") -> str:
         """The first value of one query parameter, or `default`."""
@@ -1009,8 +1175,18 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         (see _authorised), a paired phone's token opens the photo
         routes alone (see _authorised_device), and a companion's status
         token the three status routes alone (see _authorised_status).
+
+        Before all of that, a request a proxy or tunnel relayed, or one
+        whose headers did not parse, is refused and its connection
+        closed (_refused_before_any_route), the two open routes
+        included: a tunnel's own pages would otherwise show the
+        dashboard to the world.
         """
         path = self._split_request_url()
+        if self._refused_before_any_route():
+            return None
+        if path is None:
+            return self._send_unreadable_target()
         if path == "/api/ping":
             return self._serve_ping()
         if path == "/":
@@ -1067,9 +1243,15 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         the phone's credential, and the phone has no other yet. No
         query token anywhere, deliberately: nothing this handler writes
         may be reachable by a request a cross-site <form> can forge.
-        See _authorised.
+        See _authorised. A request a proxy or tunnel relayed, or one
+        whose headers did not parse, is refused before any of it, as in
+        do_GET.
         """
         path = self._split_request_url()
+        if self._refused_before_any_route():
+            return None
+        if path is None:
+            return self._send_unreadable_target()
         if path == "/api/pair/claim":
             return self._serve_pairing_claim()
         if not self._request_authorised("POST", path):
@@ -1107,6 +1289,31 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
             "/api/drobo/select": self._serve_drobo_select,
             "/api/mock/sign-in": self._mock_sign_in,
         }
+
+    def _answer_other_method(self) -> None:
+        """
+        A HEAD, PUT, PATCH, DELETE or OPTIONS: the agent serves none of
+        them, and answers each as http.server would without a handler
+        (501, its own page), once a relayed request, or one whose
+        header block cannot be trusted, has been refused as on GET and
+        POST. Until 2026-12-10 a relayed one got that 501 page, which
+        does not say what was wrong, though the documentation promised
+        the 403. Any other method (TRACE, a made-up one) still reaches
+        http.server's 501 with no handler run.
+        """
+        self._split_request_url()
+        if self._refused_before_any_route():
+            return None
+        return self.send_error(http.HTTPStatus.NOT_IMPLEMENTED,
+                               f"Unsupported method ({self.command!r})")
+
+    # The methods http.server dispatches by name, so a relayed one is
+    # refused as relayed first; none of them is served.
+    do_HEAD = _answer_other_method  # noqa: N815 - http.server's name
+    do_PUT = _answer_other_method  # noqa: N815 - http.server's name
+    do_PATCH = _answer_other_method  # noqa: N815 - http.server's name
+    do_DELETE = _answer_other_method  # noqa: N815 - http.server's name
+    do_OPTIONS = _answer_other_method  # noqa: N815 - http.server's name
 
     # -- GET: readings from the last poll ------------------------------
 
@@ -1161,10 +1368,18 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
             self.monitor.snapshot_dict().get("performance", {}))
 
     def _serve_alerts(self) -> None:
-        """Active alerts, or every alert ever raised with ?all=1."""
+        """
+        Active alerts, or every alert ever raised with ?all=1. A reader
+        let in by a status token gets each message as a fixed sentence
+        (status_alerts.py): the owner's text can name serials, a
+        Drobo's name, addresses and MAC addresses, and a companion has
+        no need of any of it.
+        """
         want_all = self._query_value("all", "0") not in ("0", "", "false")
         alerts = (self.monitor.all_alerts() if want_all
                   else self.monitor.active_alerts())
+        if self.answered_for_status_token:
+            alerts = status_alerts.with_fixed_sentences(alerts)
         return self._send_json({"alerts": alerts})
 
     def _serve_history(self) -> None:
@@ -1546,9 +1761,15 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         it was last used since the agent started. Never a token, nor a
         token's digest. The admin token only: a companion has no
         business seeing the others.
+
+        Also "status_listener", the companion-only listener's state
+        (status_listener.ListenerState): on or off, where, for whom,
+        and why it is not listening when it is not, so the admin can
+        see why a companion cannot connect without reading the console.
         """
-        return self._send_json(
-            {"status_tokens": self.issued_status_tokens.list_tokens()})
+        return self._send_json({
+            "status_tokens": self.issued_status_tokens.list_tokens(),
+            "status_listener": self.status_listener_state.as_dict()})
 
     # -- POST: the agent's own actions ---------------------------------
 
@@ -3580,16 +3801,17 @@ class AgentHTTPServer(ThreadingHTTPServer):
 
 
 def build_http_server(config: dict, monitor, photo_store,
-                      paired_devices=None, issued_status_tokens=None):
+                      paired_devices=None, issued_status_tokens=None,
+                      status_listener_state=None):
     """Build the agent's HTTP server without starting it.
 
     The caller decides how it runs: run_agent.py serves it on the main
     thread until Ctrl+C, while the test suites serve it on a background
     thread and shut it down when their checks are done. The monitor,
-    photo store, paired phones, status tokens and token go onto the
-    handler class because http.server makes a fresh handler for every
-    connection, so a second server built in the same process replaces
-    the first one's.
+    photo store, paired phones, status tokens, the status listener's
+    state and token go onto the handler class because http.server
+    makes a fresh handler for every connection, so a second server
+    built in the same process replaces the first one's.
 
     The port is claimed first, and the handler class is filled in only
     once it has been: a bind that fails (another agent on the port)
@@ -3603,6 +3825,10 @@ def build_http_server(config: dict, monitor, photo_store,
     `issued_status_tokens`, a status_tokens.StatusTokens, is the same:
     the file beside config.json from run_agent.py, memory only when
     left out.
+    `status_listener_state`, a status_listener.ListenerState, is what
+    GET /api/status-tokens reports about the companion-only listener.
+    run_agent.py hands in the one its listener writes; left out, it is
+    read from config alone, which for every test suite says "off".
     """
     bind_address = config["agent"]["bind"]
     port = int(config["agent"]["port"])
@@ -3615,5 +3841,8 @@ def build_http_server(config: dict, monitor, photo_store,
     _ApiRequestHandler.issued_status_tokens = (
         issued_status_tokens if issued_status_tokens is not None
         else status_tokens.StatusTokens())
+    _ApiRequestHandler.status_listener_state = (
+        status_listener_state if status_listener_state is not None
+        else status_listener.ListenerState.from_config(config))
     _ApiRequestHandler.token = config["agent"]["token"]
     return httpd

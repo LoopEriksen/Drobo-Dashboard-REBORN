@@ -82,6 +82,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<DroboSettings.ManualDevice> _manualDevices = new();
     private readonly ObservableCollection<DroboAppRow> _droboApps = new();
     private readonly ObservableCollection<EventLogRow> _eventLog = new();
+    private readonly ObservableCollection<StatusTokenText.TokenListing> _statusTokens = new();
 
     // The guest-logon explanation from the last /api/shares response, kept
     // around so a Connect-as dialog opened later (or an ERROR_ACCESS_DENIED
@@ -258,6 +259,9 @@ public partial class MainWindow : Window
         ManualDevicesList.ItemsSource = _manualDevices;
         DroboAppsList.ItemsSource = _droboApps;
         EventLogList.ItemsSource = _eventLog;
+        StatusTokensList.ItemsSource = _statusTokens;
+        KeepStatusTokenCopiesPrivate();
+        PutStatusTokenAwayWhenHidden();
 
         _statusPollTimer.Tick += async (_, _) => await PollStatusOnce();
 
@@ -1606,6 +1610,9 @@ public partial class MainWindow : Window
         _generation++;
         _alertNotifier.Reset();
         HideSettingsTabConfig();
+        // A status token issued here is put away when the window leaves
+        // this Drobo, as on a change of Drobo (see NoticeWhichDrobo).
+        ForgetShownStatusToken();
 
         // Last, so the search is the newest piece of work there is.
         ShowLanding();
@@ -1803,14 +1810,32 @@ public partial class MainWindow : Window
         AdvancedLocked.Visibility = Visibility.Visible;
         foreach (var resultBox in new[] { BrightnessResult, SpindownResult, AccessResult })
             resultBox.Visibility = Visibility.Collapsed;
+        // The status-token card goes back to how it was before the first
+        // unlock: no token on screen, no typed name, no list.
+        ForgetShownStatusToken();
+        StatusTokenNameBox.Clear();
+        ForgetStatusTokenList();
+        StatusTokensError.Visibility = Visibility.Collapsed;
     }
 
-    /// <summary>Seed the controls from the device so "Apply" starts from what
-    /// is actually set, and the share list is the real one.</summary>
+    /// <summary>
+    /// Seed the controls from the device so "Apply" starts from what is
+    /// actually set, and the share list is the real one; and read the
+    /// status tokens again.
+    ///
+    /// The status-token card's reload starts first, without waiting for
+    /// the Drobo reads: its first step puts away a token shown earlier, and
+    /// it must do that at once, not after the brightness read has waited
+    /// out an unanswering Drobo, or a token issued in the meantime would
+    /// be put away the moment it was shown. It reads only the agent, so it
+    /// takes nothing from the Drobo's command port.
+    /// </summary>
     private async Task LoadAdvancedCurrentValues()
     {
+        var statusTokenCardLoad = ReloadStatusTokenCard();
         await LoadBrightnessValue();
         await LoadAccessChoices();
+        await statusTokenCardLoad;
     }
 
     /// <summary>Starts the brightness slider at the device's own value. A
@@ -2058,13 +2083,22 @@ public partial class MainWindow : Window
     /// serialised.</summary>
     private async Task<(bool ok, JsonElement root)> PostJsonWith(HttpClient client, string path, string bodyJson)
     {
+        var (statusCode, root) = await PostJsonForStatus(client, path, bodyJson);
+        return (statusCode is >= 200 and <= 299, root);
+    }
+
+    /// <summary>PostJsonWith, keeping the HTTP status code itself, for a
+    /// caller that tells a 404 (an agent older than the route) from the
+    /// agent's other refusals.</summary>
+    private async Task<(int statusCode, JsonElement root)> PostJsonForStatus(HttpClient client, string path, string bodyJson)
+    {
         using var request = new HttpRequestMessage(HttpMethod.Post, BaseUrl + path);
         request.Headers.Add("X-Agent-Token", Token.Password);
         request.Content = new StringContent(bodyJson, System.Text.Encoding.UTF8, "application/json");
         using var response = await client.SendAsync(request);
         var json = await response.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(json) ? "{}" : json);
-        return (response.IsSuccessStatusCode, doc.RootElement.Clone());
+        return ((int)response.StatusCode, doc.RootElement.Clone());
     }
 
     /// <summary>GET a route and return its parsed body. Unlike PostJson this
@@ -3007,7 +3041,9 @@ public partial class MainWindow : Window
     /// Advanced Configuration card's values (read again if the card is open),
     /// the Settings tab's network settings, and the results of the first
     /// Drobo's changes. The share list needs nothing here: it is read again
-    /// on every tick.
+    /// on every tick. A status token on screen is put away too: tokens are
+    /// the agent's, not a Drobo's, but a secret belongs on screen only while
+    /// it is being copied, and a change of Drobo means that moment has gone.
     ///
     /// The agent can be switched to another Drobo while this window shows the
     /// first -- from a browser page (POST /api/drobo/select), or by a restart
@@ -3029,6 +3065,7 @@ public partial class MainWindow : Window
             resultBox.Visibility = Visibility.Collapsed;
         IdentifyResultBox.Visibility = Visibility.Collapsed;
         HideSettingsTabConfig();
+        ForgetShownStatusToken();
         if (_adminUnlocked) _ = LoadAdvancedCurrentValues();
     }
 
@@ -4712,5 +4749,394 @@ public partial class MainWindow : Window
             ChipBackground = chipBg,
             SeverityBrush = chipFg,
         };
+    }
+
+    // ---------------------------------------------------------------
+    // Tools tab, Advanced Configuration: status tokens for companion
+    // services. The agent's own setting, never a Drobo write: nothing in
+    // this region sends a byte to the Drobo, so no esa_id goes with it.
+    // The rules and words live in StatusTokenText.cs.
+    // ---------------------------------------------------------------
+
+    /// <summary>The id of the status token on screen in the card, or ""
+    /// when none is, so that revoking that token takes it off the screen
+    /// as well. The token itself is held only by StatusTokenShownText, and
+    /// only until ForgetShownStatusToken.</summary>
+    private string _shownStatusTokenId = "";
+
+    /// <summary>Moves on every time ForgetShownStatusToken puts the card's
+    /// token away (Lock, a change of Drobo, a reload, a revoke of the token
+    /// shown, the window hidden to the tray), so an issue or a list read
+    /// whose answer arrives afterwards can tell that the card it was asked
+    /// from is gone: the issue does not show its token on the card that
+    /// replaced it, and the list read does not refill a locked card.</summary>
+    private int _statusTokenCardVersion;
+
+    private async void StatusTokensRefreshBtn_Click(object sender, RoutedEventArgs e) => await ReloadStatusTokenCard();
+
+    /// <summary>
+    /// Puts the shown token away whenever the window is hidden. With
+    /// close-to-tray on, closing the window only hides it
+    /// (TrayIconManager), and a token left on screen would still be there
+    /// for whoever restored it from the tray, which the card's other
+    /// put-aways (Lock, a change of Drobo, a reload) never covered.
+    /// Minimising does not hide the window, and leaves the token. Putting
+    /// it away also drops a list read still in flight
+    /// (RefreshStatusTokenList), so the list is read again when the window
+    /// is shown and the card is still unlocked: a token issued just before
+    /// the window was hidden would otherwise be missing from it until the
+    /// next Refresh.
+    /// </summary>
+    private void PutStatusTokenAwayWhenHidden()
+    {
+        IsVisibleChanged += async (_, e) =>
+        {
+            if (e.NewValue is false)
+            {
+                ForgetShownStatusToken();
+                return;
+            }
+            if (_adminUnlocked) await RefreshStatusTokenList();
+        };
+    }
+
+    /// <summary>
+    /// Puts away a token shown earlier, then reads the list again. A reload
+    /// takes the token off the screen because the agent will never show it
+    /// again: once copied it has nothing more to do here, and somebody
+    /// passing the screen later should not find it.
+    /// </summary>
+    private Task ReloadStatusTokenCard()
+    {
+        ForgetShownStatusToken();
+        return RefreshStatusTokenList();
+    }
+
+    /// <summary>
+    /// GET /api/status-tokens: the tokens issued, and the status listener's
+    /// state when the agent reports it. Built here rather than through
+    /// FetchJson, which throws on a non-2xx, because the status code
+    /// matters: a 404 is an agent older than status tokens, said plainly
+    /// (StatusTokenText.DescribeFailure). A failure clears the list, so a
+    /// stale one never sits under the error looking current. An answer
+    /// that arrives after the card was put away (_statusTokenCardVersion)
+    /// is dropped: until 2026-12-10 a read still in flight when Lock was
+    /// pressed refilled the list inside the locked card.
+    /// </summary>
+    private async Task RefreshStatusTokenList()
+    {
+        StatusTokensRefreshBtn.IsEnabled = false;
+        StatusTokensError.Visibility = Visibility.Collapsed;
+        int cardVersion = _statusTokenCardVersion;
+        try
+        {
+            using var response = await GetFromAgentRereadingTokenOnce("/api/status-tokens");
+            var json = await response.Content.ReadAsStringAsync();
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(json) ? "{}" : json);
+            if (cardVersion != _statusTokenCardVersion) return;
+            if (!response.IsSuccessStatusCode)
+            {
+                ShowStatusTokensUnavailable(StatusTokenText.DescribeFailure((int)response.StatusCode, doc.RootElement));
+                return;
+            }
+            RenderStatusTokens(doc.RootElement);
+        }
+        catch (Exception ex)
+        {
+            if (cardVersion != _statusTokenCardVersion) return;
+            ShowStatusTokensUnavailable("Could not reach the agent.  (" + ex.Message + ")");
+        }
+        finally
+        {
+            StatusTokensRefreshBtn.IsEnabled = true;
+        }
+    }
+
+    /// <summary>Fills the card from a successful GET /api/status-tokens
+    /// answer: the rows, the empty-list line, and the listener's line
+    /// (collapsed when an older agent does not report one).</summary>
+    private void RenderStatusTokens(JsonElement root)
+    {
+        _statusTokens.Clear();
+        foreach (var listing in StatusTokenText.ParseTokenList(root, TimeZoneInfo.Local)) _statusTokens.Add(listing);
+        StatusTokensEmpty.Visibility = _statusTokens.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        var listenerText = StatusTokenText.DescribeListener(root);
+        StatusListenerText.Text = listenerText;
+        StatusListenerText.Visibility = listenerText.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    /// <summary>Shows why the list could not be read, with the list
+    /// cleared.</summary>
+    private void ShowStatusTokensUnavailable(string message)
+    {
+        ForgetStatusTokenList();
+        StatusTokensError.Text = message;
+        StatusTokensError.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>Clears the rows, the empty-list line and the listener's
+    /// line, as before the first read.</summary>
+    private void ForgetStatusTokenList()
+    {
+        _statusTokens.Clear();
+        StatusTokensEmpty.Visibility = Visibility.Collapsed;
+        StatusListenerText.Text = "";
+        StatusListenerText.Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>
+    /// Issue a token: the name checked here first (StatusTokenText.NameProblem),
+    /// then POST /api/status-tokens. PostJson's request, not PostWriteJson's:
+    /// a status token is the agent's setting, not a change to a Drobo, so it
+    /// carries no esa_id and waits no write timeout; PostJsonForStatus keeps
+    /// the status code, so an older agent's 404 is said as such. On success
+    /// the token is shown once, and the list is read again WITHOUT the reload
+    /// that would put the new token straight away. An answer that arrives
+    /// after the card was put away (Lock, a change of Drobo, a reload) is not
+    /// shown at all: see NoteTokenIssuedAfterCardLeft. One that never arrives
+    /// or cannot be read may still have issued a token: see
+    /// NoteIssueUnanswered.
+    /// </summary>
+    private async void StatusTokenIssueBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_adminUnlocked) return;
+        var problem = StatusTokenText.NameProblem(StatusTokenNameBox.Text);
+        if (problem is not null)
+        {
+            ShowConfigResult(StatusTokensResult, false, problem);
+            return;
+        }
+        StatusTokenIssueBtn.IsEnabled = false;
+        int cardVersion = _statusTokenCardVersion;
+        try
+        {
+            var (statusCode, root) = await PostJsonForStatus(_agentHttpClient, "/api/status-tokens",
+                JsonSerializer.Serialize(new { token_name = StatusTokenText.TrimmedName(StatusTokenNameBox.Text) }));
+            bool ok = statusCode is >= 200 and <= 299;
+            if (cardVersion != _statusTokenCardVersion)
+            {
+                await NoteTokenIssuedAfterCardLeft(ok);
+                return;
+            }
+            var issued = ok ? StatusTokenText.ParseIssuedToken(root) : null;
+            if (issued is null)
+            {
+                ShowConfigResult(StatusTokensResult, false, StatusTokenText.DescribeIssueFailure(statusCode, root));
+                if (ok) await RefreshStatusTokenList();
+                return;
+            }
+            ShowIssuedStatusToken(issued);
+            StatusTokenNameBox.Clear();
+            await RefreshStatusTokenList();
+        }
+        catch (Exception ex)
+        {
+            await NoteIssueUnanswered(ex.Message);
+        }
+        finally
+        {
+            StatusTokenIssueBtn.IsEnabled = true;
+        }
+    }
+
+    /// <summary>
+    /// An issue whose answer never arrived or could not be read: the agent
+    /// did not answer within _agentHttpClient's timeout, the connection
+    /// dropped, or the body was not JSON. The agent may have issued and
+    /// saved a token all the same, one nobody has seen, so the card says to
+    /// revoke a new entry, and reads the list, where it would show. Until
+    /// 2026-12-10 it said only that the agent could not be reached, and such
+    /// a token stayed valid unnoticed until the next Refresh. Locked, it
+    /// says nothing: the next unlock reads the list.
+    /// </summary>
+    private async Task NoteIssueUnanswered(string failureDetail)
+    {
+        if (!_adminUnlocked) return;
+        ShowConfigResult(StatusTokensResult, false, StatusTokenText.DescribeIssueUnanswered(failureDetail));
+        await RefreshStatusTokenList();
+    }
+
+    /// <summary>
+    /// An issue answered after the card it was asked from was put away: the
+    /// owner locked the card, switched Drobo or reloaded it while the agent
+    /// was answering. The token is not shown, because the card on screen now
+    /// was never asked for it, and after Lock nothing should hold it. While
+    /// the card is unlocked it says a token was issued unseen, to be revoked,
+    /// and reads the list; locked, it says nothing, and the next unlock reads
+    /// the list, where the token shows.
+    /// </summary>
+    private async Task NoteTokenIssuedAfterCardLeft(bool issuedOk)
+    {
+        if (!issuedOk || !_adminUnlocked) return;
+        ShowConfigResult(StatusTokensResult, false, StatusTokenText.IssuedUnseenSentence);
+        await RefreshStatusTokenList();
+    }
+
+    /// <summary>Puts a just-issued token on screen, the one time it is
+    /// shown, with the line that says so.</summary>
+    private void ShowIssuedStatusToken(StatusTokenText.IssuedToken issued)
+    {
+        _shownStatusTokenId = issued.TokenId;
+        StatusTokenShownText.Text = issued.StatusToken;
+        StatusTokenShownPanel.Visibility = Visibility.Visible;
+        ShowConfigResult(StatusTokensResult, true, $"Issued \"{issued.TokenName}\".");
+    }
+
+    /// <summary>Takes the shown token off the screen and forgets which one
+    /// it was, with the result line that spoke about it. Called on Lock, on
+    /// a change of Drobo, on every reload of the card and when the window is
+    /// hidden (PutStatusTokenAwayWhenHidden).</summary>
+    private void ForgetShownStatusToken()
+    {
+        _statusTokenCardVersion++;
+        StatusTokenShownText.Clear();
+        StatusTokenShownPanel.Visibility = Visibility.Collapsed;
+        _shownStatusTokenId = "";
+        StatusTokensResult.Visibility = Visibility.Collapsed;
+    }
+
+    private void StatusTokenCopyBtn_Click(object sender, RoutedEventArgs e) =>
+        CopyStatusTokenPrivately(StatusTokenShownText.Text);
+
+    /// <summary>
+    /// Every way to copy the shown token goes through
+    /// CopyStatusTokenPrivately: Ctrl+C (and any other Copy command) is
+    /// caught on its way down to the box, before the box's own copy, which
+    /// would put the token on the clipboard with nothing asking Windows to
+    /// keep it out of clipboard history; and the right-click menu is one
+    /// whose Copy does the same. The whole token is copied whatever is
+    /// selected: part of a token opens nothing.
+    /// </summary>
+    private void KeepStatusTokenCopiesPrivate()
+    {
+        CommandManager.AddPreviewExecutedHandler(StatusTokenShownText, (_, e) =>
+        {
+            if (e.Command != ApplicationCommands.Copy) return;
+            e.Handled = true;
+            CopyStatusTokenPrivately(StatusTokenShownText.Text);
+        });
+        var copyItem = new MenuItem { Header = "Copy", InputGestureText = "Ctrl+C" };
+        copyItem.Click += (_, _) => CopyStatusTokenPrivately(StatusTokenShownText.Text);
+        var copyMenu = new ContextMenu();
+        copyMenu.Items.Add(copyItem);
+        StatusTokenShownText.ContextMenu = copyMenu;
+    }
+
+    /// <summary>
+    /// Puts <paramref name="statusToken"/> on the clipboard with the formats
+    /// that ask Windows to keep it out of clipboard history, cloud
+    /// clipboard and clipboard monitors (StatusTokenText.ClipboardPrivacyFormats).
+    /// Copied with flush, so the token stays on the clipboard after this
+    /// app closes. Another program can hold the clipboard open for a
+    /// moment, and the copy then throws; the result line says so.
+    /// </summary>
+    private void CopyStatusTokenPrivately(string statusToken)
+    {
+        if (string.IsNullOrEmpty(statusToken)) return;
+        var clipboardData = new DataObject();
+        clipboardData.SetText(statusToken, TextDataFormat.UnicodeText);
+        foreach (var (formatName, formatBytes) in StatusTokenText.ClipboardPrivacyFormats())
+        {
+            clipboardData.SetData(formatName, new MemoryStream(formatBytes, 0, formatBytes.Length,
+                                                               writable: false, publiclyVisible: true));
+        }
+        try
+        {
+            Clipboard.SetDataObject(clipboardData, true);
+            ShowConfigResult(StatusTokensResult, true,
+                "Copied. Windows was asked to keep it out of clipboard history and cloud clipboard.");
+        }
+        catch (ExternalException)
+        {
+            ShowConfigResult(StatusTokensResult, false,
+                "Could not copy: the clipboard is in use by another program. Try Copy again in a moment.");
+        }
+    }
+
+    /// <summary>
+    /// One row's Revoke: asked first (StatusTokenText.RevokeQuestion, the
+    /// ConfirmMirrorIfOn pattern, No as the default), then POST
+    /// /api/status-tokens/revoke. When the token on screen is the one being
+    /// revoked, it is put away at once, whatever the answer: the owner has
+    /// said it should not be used. The agent's own words are shown either
+    /// way, and the list is read again. An answer that arrives after the
+    /// card was put away (_statusTokenCardVersion) is not shown on the card
+    /// that replaced it: see NoteRevokeAnsweredAfterCardLeft. One that never
+    /// arrives or cannot be read may have revoked the token or not: see
+    /// NoteRevokeUnanswered.
+    /// </summary>
+    private async void StatusTokenRevokeBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_adminUnlocked) return;
+        if (sender is not Button button || button.Tag is not StatusTokenText.TokenListing token) return;
+        var answer = MessageBox.Show(this, StatusTokenText.RevokeQuestion(token), "Drobo Dashboard REBORN",
+            MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+        if (answer != MessageBoxResult.Yes || !_adminUnlocked) return;
+
+        if (string.Equals(token.TokenId, _shownStatusTokenId, StringComparison.Ordinal)) ForgetShownStatusToken();
+        button.IsEnabled = false;
+        // Taken after the put-away just above, which moves it on purpose.
+        int cardVersion = _statusTokenCardVersion;
+        try
+        {
+            var (ok, root) = await PostJson("/api/status-tokens/revoke", new { token_id = token.TokenId });
+            if (cardVersion != _statusTokenCardVersion)
+            {
+                await NoteRevokeAnsweredAfterCardLeft();
+                return;
+            }
+            ShowConfigResult(StatusTokensResult, ok,
+                ok ? $"Revoked \"{token.TokenName}\"." : GetStringOr(root, "error", "The agent did not revoke it."));
+            await RefreshStatusTokenList();
+        }
+        catch (Exception ex)
+        {
+            await NoteRevokeUnanswered(token, cardVersion, ex.Message);
+        }
+        finally
+        {
+            // After a refresh this button belongs to a replaced row, so
+            // restoring it is harmless either way.
+            button.IsEnabled = true;
+        }
+    }
+
+    /// <summary>
+    /// A revoke answered, or left unanswered, after the card it was asked
+    /// from was put away: the owner locked the card, switched Drobo or
+    /// reloaded it, or the window was hidden, while the agent was answering.
+    /// Until 2026-12-10 the answer was shown all the same, on a card that
+    /// never asked, even a locked one. Now nothing is said; while the card
+    /// is unlocked the list is read again, because a reload's own read may
+    /// have come before the agent revoked the token. Locked, the next unlock
+    /// reads the list.
+    /// </summary>
+    private async Task NoteRevokeAnsweredAfterCardLeft()
+    {
+        if (!_adminUnlocked) return;
+        await RefreshStatusTokenList();
+    }
+
+    /// <summary>
+    /// A revoke whose answer never arrived or could not be read: the agent
+    /// did not answer within _agentHttpClient's timeout, the connection
+    /// dropped, or the body was not JSON. The agent may have revoked the
+    /// token all the same, or not, so the card says it cannot tell
+    /// (StatusTokenText.DescribeRevokeUnanswered) and reads the list, which
+    /// shows whether the token is still there, as NoteIssueUnanswered does
+    /// for an issue. Until 2026-12-10 it said only that the agent could not
+    /// be reached, and the list went on showing the token as before. On a
+    /// card put away meanwhile, NoteRevokeAnsweredAfterCardLeft.
+    /// </summary>
+    private async Task NoteRevokeUnanswered(StatusTokenText.TokenListing token, int cardVersion, string failureDetail)
+    {
+        if (cardVersion != _statusTokenCardVersion)
+        {
+            await NoteRevokeAnsweredAfterCardLeft();
+            return;
+        }
+        ShowConfigResult(StatusTokensResult, false, StatusTokenText.DescribeRevokeUnanswered(token, failureDetail));
+        await RefreshStatusTokenList();
     }
 }

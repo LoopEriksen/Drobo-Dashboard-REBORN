@@ -71,7 +71,9 @@ def _format_bytes(size_bytes: float) -> str:
 # adds an entry for each condition that holds; none of them raises or
 # sends anything itself. They stay in this file and keep the literal
 # seen[...] subscripts, because test_notification_simulation reads
-# this source to find every alert key the agent can raise.
+# this source to find every alert key the agent can raise, and
+# test_agent.py holds status_alerts.FIXED_ALERT_SENTENCES to them: a
+# new key needs its fixed sentence there.
 
 
 def _unreachable_rule(

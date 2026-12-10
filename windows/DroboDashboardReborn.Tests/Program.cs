@@ -741,6 +741,260 @@ Check("a resolved alert's 'cleared' moving on is a change",
 
 
 // ---------------------------------------------------------------------------
+// StatusTokenText -- the Tools tab's status-token card.
+//
+// The card issues the credential a companion service (another program on the
+// owner's own network, such as a photo server) reads the Drobo's health with,
+// so what it shows, keeps and logs matters more than its pixels: the token is
+// shown once, never kept, never logged. The answers here are synthetic,
+// shaped as the agent's GET and POST /api/status-tokens answers are. Placed
+// before the CredentialStore section so these run on any machine.
+Console.WriteLine("\n== StatusTokenText: the list as the agent sends it ==");
+var tokenListAnswer = ParseJson("""
+    {"status_tokens": [
+        {"token_id": "0a1b2c3d4e5f6071", "token_name": "photo server",
+         "created_at": 1800000000, "last_used_at": 1800000600},
+        {"token_id": "8899aabbccddeeff", "token_name": "spare", "created_at": 1800003600, "last_used_at": null},
+        {"token_id": "1122334455667788", "token_name": "a fraction", "created_at": 1800000000.9},
+        "not an object",
+        {"token_name": "no id", "created_at": 1800000000},
+        {"token_id": "", "token_name": "an empty id"},
+        {"token_id": "99aa99aa99aa99aa", "token_name": "odd time", "created_at": "yesterday"}
+    ]}
+    """);
+var tokenListings = Attempt(() => StatusTokenText.ParseTokenList(tokenListAnswer, TimeZoneInfo.Utc))
+    as IReadOnlyList<StatusTokenText.TokenListing> ?? new List<StatusTokenText.TokenListing>();
+Check("every entry with an id is listed, in the agent's order",
+      string.Join(",", tokenListings.Select(listing => listing.TokenId))
+      == "0a1b2c3d4e5f6071,8899aabbccddeeff,1122334455667788,99aa99aa99aa99aa",
+      string.Join(",", tokenListings.Select(listing => listing.TokenId)));
+Check("-- a row that is not an object, or has no id, is skipped (it could not be revoked)",
+      tokenListings.All(listing => listing.TokenName is not "no id" and not "an empty id"));
+Check("created_at 1800000000 reads 2027-01-15 08:00 in UTC",
+      tokenListings.Count > 0 && tokenListings[0].IssuedText == "2027-01-15 08:00", tokenListings.FirstOrDefault());
+Check("-- and last_used_at ten minutes later reads 08:10",
+      tokenListings.Count > 0 && tokenListings[0].LastUsedText == "2027-01-15 08:10", tokenListings.FirstOrDefault());
+Check("a null last_used_at reads 'not since the agent started'",
+      tokenListings.Count > 1 && tokenListings[1].LastUsedText == StatusTokenText.NotUsedSinceStart
+      && StatusTokenText.NotUsedSinceStart == "not since the agent started", tokenListings.ElementAtOrDefault(1));
+Check("-- and so does a missing one",
+      tokenListings.Count > 2 && tokenListings[2].LastUsedText == StatusTokenText.NotUsedSinceStart,
+      tokenListings.ElementAtOrDefault(2));
+Check("a fraction of a second is rounded down, as Python's int() does",
+      tokenListings.Count > 2 && tokenListings[2].IssuedText == "2027-01-15 08:00", tokenListings.ElementAtOrDefault(2));
+Check("each row's Revoke button is named, for a screen reader, by its token's name and issue date",
+      tokenListings.Count > 1
+      && tokenListings[0].RevokeButtonName == "Revoke the status token \"photo server\", issued 2027-01-15 08:00"
+      && tokenListings[0].RevokeButtonName != tokenListings[1].RevokeButtonName,
+      tokenListings.FirstOrDefault()?.RevokeButtonName);
+Check("a time that is not a number reads 'unknown'",
+      tokenListings.Count > 3 && tokenListings[3].IssuedText == StatusTokenText.UnknownTime,
+      tokenListings.ElementAtOrDefault(3));
+var twoHoursEast = TimeZoneInfo.CreateCustomTimeZone("test+02", TimeSpan.FromHours(2), "test+02", "test+02");
+Check("the time is given in the zone asked for (this PC's own, in the app)",
+      StatusTokenText.LocalTimeText(1800000000, twoHoursEast, "x") == "2027-01-15 10:00",
+      StatusTokenText.LocalTimeText(1800000000, twoHoursEast, "x"));
+Check("no time, a negative one or one past year 9999 gives the caller's word",
+      StatusTokenText.LocalTimeText(null, TimeZoneInfo.Utc, "x") == "x"
+      && StatusTokenText.LocalTimeText(-1, TimeZoneInfo.Utc, "x") == "x"
+      && StatusTokenText.LocalTimeText(long.MaxValue, TimeZoneInfo.Utc, "x") == "x");
+foreach (var (shape, answerJson) in new[]
+{
+    ("no status_tokens key", "{\"ok\": true}"),
+    ("status_tokens that is not a list", "{\"status_tokens\": {\"token_id\": \"0a1b2c3d4e5f6071\"}}"),
+    ("status_tokens that is null", "{\"status_tokens\": null}"),
+    ("an answer that is a list", "[1, 2]"),
+})
+{
+    var parsed = Attempt(() => StatusTokenText.ParseTokenList(ParseJson(answerJson), TimeZoneInfo.Utc));
+    Check($"{shape} gives an empty list, without throwing",
+          parsed is IReadOnlyList<StatusTokenText.TokenListing> { Count: 0 }, parsed);
+}
+
+Console.WriteLine("\n== StatusTokenText: the token issued, shown once ==");
+const string syntheticStatusToken = "synthetic-status-token-0123456789abcdefghij";
+Check("the synthetic token is as long as a real one (43 characters)", syntheticStatusToken.Length == 43);
+var issueAnswerJson = "{\"token_id\": \"0a1b2c3d4e5f6071\", \"token_name\": \"photo server\", "
+                    + "\"created_at\": 1800000000, \"status_token\": \"" + syntheticStatusToken + "\"}";
+var issuedToken = Attempt(() => StatusTokenText.ParseIssuedToken(ParseJson(issueAnswerJson))) as StatusTokenText.IssuedToken;
+Check("a full answer gives the id, the name and the token",
+      issuedToken is { TokenId: "0a1b2c3d4e5f6071", TokenName: "photo server", StatusToken: syntheticStatusToken });
+Check("-- and printing it does not print the token",
+      issuedToken is not null && !issuedToken.ToString().Contains(syntheticStatusToken)
+      && issuedToken.ToString().Contains("0a1b2c3d4e5f6071"));
+foreach (var (shape, answerJson) in new[]
+{
+    ("no status_token", "{\"token_id\": \"0a1b2c3d4e5f6071\", \"token_name\": \"photo server\"}"),
+    ("a status_token that is a number", "{\"token_id\": \"0a1b2c3d4e5f6071\", \"status_token\": 7}"),
+    ("an empty status_token", "{\"token_id\": \"0a1b2c3d4e5f6071\", \"status_token\": \"\"}"),
+    ("no token_id", "{\"status_token\": \"" + syntheticStatusToken + "\"}"),
+    ("an error answer", "{\"error\": \"token_name must be printable text\"}"),
+})
+{
+    var parsed = Attempt(() => StatusTokenText.ParseIssuedToken(ParseJson(answerJson)));
+    Check($"{shape} gives no token, without throwing", parsed is null, parsed);
+}
+Check("the shown-once line says it will not be shown again",
+      StatusTokenText.ShownOnceSentence.Contains("will not be shown again"));
+Check("an issue refused shows the agent's own reason",
+      StatusTokenText.DescribeIssueFailure(400, ParseJson("{\"error\": \"token_name must be printable text\"}"))
+      == "token_name must be printable text");
+Check("-- and one refused without a reason says no token was issued",
+      StatusTokenText.DescribeIssueFailure(500, ParseJson("{}")) == "The agent did not issue a token.",
+      StatusTokenText.DescribeIssueFailure(500, ParseJson("{}")));
+Check("an issue answered 404 is an agent older than status tokens, not a bare 'not found'",
+      StatusTokenText.DescribeIssueFailure(404, ParseJson("{\"error\": \"not found\", \"path\": \"/api/status-tokens\"}"))
+      == StatusTokenText.OlderAgentSentence);
+Check("an answer that was ok but held no token says to revoke the new entry",
+      StatusTokenText.DescribeIssueFailure(200, ParseJson("{\"ok\": true}")).Contains("revoke it"));
+Check("an issue refused at the agent's limit (409) shows the agent's own reason",
+      StatusTokenText.DescribeIssueFailure(409, ParseJson("{\"error\": \"8 status tokens are issued already\"}"))
+      == "8 status tokens are issued already");
+Check("-- and so does one refused for the admin token (401)",
+      StatusTokenText.DescribeIssueFailure(401, ParseJson("{\"error\": \"missing or invalid X-Agent-Token\"}"))
+      == "missing or invalid X-Agent-Token");
+var issueUnanswered = StatusTokenText.DescribeIssueUnanswered("The request was canceled due to the configured HttpClient.Timeout");
+Check("an issue that got no answer it could read gives the reason and says to revoke a new entry",
+      issueUnanswered.Contains("HttpClient.Timeout")
+      && issueUnanswered.EndsWith(StatusTokenText.RevokeNewEntrySentence, StringComparison.Ordinal), issueUnanswered);
+var revokeUnanswered = tokenListings.Count > 0
+    ? StatusTokenText.DescribeRevokeUnanswered(tokenListings[0], "The request was canceled due to the configured HttpClient.Timeout")
+    : "";
+Check("a revoke that got no answer it could read names the token, gives the reason, and says the list shows whether it took",
+      revokeUnanswered.Contains("\"photo server\" may or may not be revoked")
+      && revokeUnanswered.Contains("HttpClient.Timeout") && revokeUnanswered.Contains("read again"), revokeUnanswered);
+Check("a token issued while the card was put away is not shown, and is to be revoked",
+      StatusTokenText.IssuedUnseenSentence.Contains("not shown")
+      && StatusTokenText.IssuedUnseenSentence.Contains("Revoke"), StatusTokenText.IssuedUnseenSentence);
+
+Console.WriteLine("\n== StatusTokenText: a name is checked as the agent checks it ==");
+Check("an empty name is a problem", StatusTokenText.NameProblem("") == StatusTokenText.NameMissingSentence);
+Check("a name of spaces is a problem", StatusTokenText.NameProblem("   ") == StatusTokenText.NameMissingSentence);
+Check("a name with spaces around it is fine (it is trimmed)", StatusTokenText.NameProblem(" my photo server ") is null);
+var sixtyFourRunes = new string('a', 63) + "\U0001F600";
+Check("64 characters are fine, one of them outside the BMP (65 UTF-16 units)",
+      sixtyFourRunes.Length == 65 && StatusTokenText.NameProblem(sixtyFourRunes) is null,
+      StatusTokenText.NameProblem(sixtyFourRunes));
+Check("65 characters are a problem",
+      StatusTokenText.NameProblem(new string('a', 64) + "\U0001F600") == StatusTokenText.NameTooLongSentence);
+foreach (var (shape, typedName) in new[]
+{
+    ("a bell character", "photo\u0007server"),
+    ("a right-to-left override", "photo\u202Eserver"),
+    ("a line break", "photo\nserver"),
+    ("an ideographic space", "photo\u3000server"),
+    ("a private-use character", "photo\uE000server"),
+    ("a lone surrogate half", "photo\uD800server"),
+})
+{
+    Check($"{shape} is a problem",
+          StatusTokenText.NameProblem(typedName) == StatusTokenText.NameNotPrintableSentence,
+          StatusTokenText.NameProblem(typedName));
+}
+Check("accents and other scripts are fine", StatusTokenText.NameProblem("Fotoserver Köln 写真") is null);
+Check("a separator character (U+001C to U+001F) at either end is trimmed, as Python's strip trims it",
+      StatusTokenText.NameProblem("\u001cphoto server\u001f") is null
+      && StatusTokenText.TrimmedName("\u001c photo server \u001f\u0085") == "photo server",
+      StatusTokenText.NameProblem("\u001cphoto server\u001f"));
+Check("-- while one inside the name is still a problem",
+      StatusTokenText.NameProblem("photo\u001fserver") == StatusTokenText.NameNotPrintableSentence);
+
+Console.WriteLine("\n== StatusTokenText: what the card says about the status listener ==");
+Check("an answer without status_listener (an older agent) says nothing",
+      StatusTokenText.DescribeListener(tokenListAnswer) == "");
+Check("a status_listener that is not an object says nothing",
+      StatusTokenText.DescribeListener(ParseJson("{\"status_listener\": \"on\"}")) == "");
+var listenerOff = StatusTokenText.DescribeListener(ParseJson("""
+    {"status_listener": {"enabled": false, "listening": false, "bind": "127.0.0.1", "port": 7421,
+                         "allowed_clients": [], "not_listening_reason": null}}
+    """));
+Check("off says off, and where the switch is",
+      listenerOff == StatusTokenText.ListenerOffSentence && listenerOff.Contains("off")
+      && listenerOff.Contains("status_listener"), listenerOff);
+const string syntheticEnabledReason =
+    "status_listener.enabled is \"yes\", neither true nor false, so the status listener stays off";
+var listenerOffWithReason = StatusTokenText.DescribeListener(ParseJson(
+    "{\"status_listener\": {\"enabled\": false, \"listening\": false, \"not_listening_reason\": "
+    + JsonSerializer.Serialize(syntheticEnabledReason) + "}}"));
+Check("off with a reason says why the switch did not take, after a colon",
+      listenerOffWithReason == "Status listener: off: " + syntheticEnabledReason, listenerOffWithReason);
+var listenerOn = StatusTokenText.DescribeListener(ParseJson("""
+    {"status_listener": {"enabled": true, "listening": true, "bind": "127.0.0.1", "port": 7421,
+                         "allowed_clients": ["127.0.0.1", "172.17.0.2"], "not_listening_reason": null}}
+    """));
+Check("on gives the address and port, and every allowed client",
+      listenerOn.StartsWith("Status listener: on") && listenerOn.Contains("127.0.0.1:7421")
+      && listenerOn.Contains("127.0.0.1, 172.17.0.2"), listenerOn);
+const string syntheticPortReason =
+    "could not listen on 127.0.0.1:7421: another program is using that port (trying again every 30 seconds)";
+var listenerDown = StatusTokenText.DescribeListener(ParseJson(
+    "{\"status_listener\": {\"enabled\": true, \"listening\": false, \"bind\": \"127.0.0.1\", \"port\": 7421, "
+    + "\"allowed_clients\": [\"127.0.0.1\"], \"not_listening_reason\": " + JsonSerializer.Serialize(syntheticPortReason) + "}}"));
+Check("not listening gives the agent's reason word for word, after a colon as on the agent's console",
+      listenerDown == "Status listener: not listening: " + syntheticPortReason, listenerDown);
+const string syntheticSettingReason =
+    "status_listener.port must be a whole number from 1 to 65535 other than agent.port (7420), not 0, "
+    + "so the status listener did not start";
+var listenerRefusedSetting = StatusTokenText.DescribeListener(ParseJson(
+    "{\"status_listener\": {\"enabled\": true, \"listening\": false, \"not_listening_reason\": "
+    + JsonSerializer.Serialize(syntheticSettingReason) + "}}"));
+Check("-- and a reason that starts with a key keeps the key as config.json spells it, never capitalised",
+      listenerRefusedSetting == "Status listener: not listening: " + syntheticSettingReason
+      && !listenerRefusedSetting.Contains("Status_listener"), listenerRefusedSetting);
+Check("on with no address, port or client reported says so, never an empty gap",
+      StatusTokenText.DescribeListener(ParseJson("""
+          {"status_listener": {"enabled": true, "listening": true, "bind": null, "port": null,
+                               "allowed_clients": [], "not_listening_reason": null}}
+          """)).Contains("at ?:?, for no listed client only"),
+      StatusTokenText.DescribeListener(ParseJson("""
+          {"status_listener": {"enabled": true, "listening": true, "bind": null, "port": null,
+                               "allowed_clients": [], "not_listening_reason": null}}
+          """)));
+Check("not listening with no reason says the agent gave none",
+      StatusTokenText.DescribeListener(ParseJson("{\"status_listener\": {\"enabled\": true, \"listening\": false}}"))
+      == StatusTokenText.ListenerNoReasonSentence);
+
+Console.WriteLine("\n== StatusTokenText: a failed read, and the revoke question ==");
+Check("a 404 is an agent older than status tokens",
+      StatusTokenText.DescribeFailure(404, ParseJson("{\"error\": \"not found\", \"path\": \"/api/status-tokens\"}"))
+      == StatusTokenText.OlderAgentSentence);
+Check("a 401 gives the agent's own reason",
+      StatusTokenText.DescribeFailure(401, ParseJson("{\"error\": \"missing or wrong X-Agent-Token\"}"))
+      == "missing or wrong X-Agent-Token");
+Check("a 500 without a reason gives the status code",
+      StatusTokenText.DescribeFailure(500, ParseJson("{}")) == "The agent answered HTTP 500.");
+var revokeQuestion = tokenListings.Count > 0 ? StatusTokenText.RevokeQuestion(tokenListings[0]) : "";
+Check("the revoke question names the token and when it was issued",
+      revokeQuestion.Contains("\"photo server\"") && revokeQuestion.Contains("2027-01-15 08:00"), revokeQuestion);
+Check("-- and says it cannot be undone", revokeQuestion.Contains("cannot be undone"), revokeQuestion);
+
+Console.WriteLine("\n== StatusTokenText: Copy asks Windows to keep the token out of clipboard history ==");
+var privacyFormats = StatusTokenText.ClipboardPrivacyFormats();
+Check("the three opt-out formats are offered",
+      privacyFormats.Keys.OrderBy(name => name, StringComparer.Ordinal).SequenceEqual(new[]
+      {
+          "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard", "ExcludeClipboardContentFromMonitorProcessing",
+      }), string.Join(",", privacyFormats.Keys));
+Check("the two Can... formats are a DWORD 0 (four zero bytes)",
+      new[] { "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard" }.All(name =>
+          privacyFormats.TryGetValue(name, out var formatBytes) && formatBytes.Length == 4 && formatBytes.All(b => b == 0)));
+privacyFormats["CanIncludeInClipboardHistory"][0] = 1;
+Check("each call gives fresh bytes, so no caller can change the next copy",
+      StatusTokenText.ClipboardPrivacyFormats()["CanIncludeInClipboardHistory"].All(b => b == 0));
+
+Console.WriteLine("\n== StatusTokenText: a status token never reaches app.log ==");
+var scrubbedIssueAnswer = AppErrorLog.RemoveSecrets(issueAnswerJson);
+Check("the issue answer's token is removed", !scrubbedIssueAnswer.Contains(syntheticStatusToken), scrubbedIssueAnswer);
+Check("-- while its id and name, which are not secret, stay readable",
+      scrubbedIssueAnswer.Contains("\"token_id\": \"0a1b2c3d4e5f6071\"")
+      && scrubbedIssueAnswer.Contains("\"token_name\": \"photo server\""), scrubbedIssueAnswer);
+var scrubbedCompactAnswer = AppErrorLog.RemoveSecrets(JsonSerializer.Serialize(new { status_token = syntheticStatusToken }));
+Check("-- and so is one in compact JSON", !scrubbedCompactAnswer.Contains(syntheticStatusToken), scrubbedCompactAnswer);
+var scrubbedHeader = AppErrorLog.RemoveSecrets("X-Status-Token: " + syntheticStatusToken);
+Check("the X-Status-Token header's value is removed", !scrubbedHeader.Contains(syntheticStatusToken), scrubbedHeader);
+
+
+// ---------------------------------------------------------------------------
 // CredentialStore -- saving a Drobo login on this PC.
 //
 // These touch the REAL Windows Credential Manager, deliberately: a store that

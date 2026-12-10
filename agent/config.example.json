@@ -58,5 +58,12 @@
     "organize_by_date": true,
     "max_upload_mb": 512,
     "max_file_gb": 32
+  },
+  "status_listener": {
+    "_comment": "OFF unless enabled is set to true. A second, separate listener for companion services on another machine: it answers GET /api/capacity, /api/health and /api/alerts to a status token and nothing else, so agent.bind can stay 127.0.0.1. bind is ONE private IPv4 address this PC has (127.0.0.1, or its address on the companion's network), never 0.0.0.0. port must differ from agent.port. allowed_clients lists each companion's own address (private IPv4 addresses or networks only); with it empty the listener does not start. docs/companion-services.md has the steps, the firewall rule included.",
+    "enabled": false,
+    "bind": "127.0.0.1",
+    "port": 7421,
+    "allowed_clients": []
   }
 }

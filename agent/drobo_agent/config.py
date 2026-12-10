@@ -99,6 +99,21 @@ DEFAULTS: dict = {
         "max_upload_mb": 512,
         "max_file_gb": 32,
     },
+    "status_listener": {
+        # OFF BY DEFAULT. A second, separate listener that answers GET
+        # /api/capacity, /api/health and /api/alerts to a companion's
+        # X-Status-Token and nothing else, so a companion on another
+        # machine never needs agent.bind opened to the network. See
+        # docs/companion-services.md.
+        "enabled": False,
+        # One IPv4 address this PC has: 127.0.0.1, or its own address on
+        # the companion's network. Never 0.0.0.0, never public.
+        "bind": "127.0.0.1",
+        "port": 7421,
+        # The only clients let in: IPv4 addresses or networks, private
+        # only. Empty means the listener does not start.
+        "allowed_clients": [],
+    },
 }
 
 

@@ -7,6 +7,64 @@ released. Every push to this repository carries this file.
 ## Unreleased
 
 ### Added
+- **A status-only listener for companion services, off by default.** A
+  companion on another machine, or in a container, used to reach the
+  agent only by binding the whole agent to the network, which put the
+  admin token's routes, the writes and the dashboard there too. The agent
+  can now open a second, separate port (7421 unless changed) that answers
+  `GET /api/capacity`, `/api/health` and `/api/alerts` to an
+  `X-Status-Token` and nothing else, while `agent.bind` stays
+  `127.0.0.1`. It is off until `config.json`'s new `status_listener`
+  block says `"enabled": true`, and does not start, saying why, without
+  an `allowed_clients` list. It binds one IPv4 address and lets in only
+  the addresses and networks listed (at most 16), all of them loopback,
+  10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 169.254.0.0/16: anything
+  the internet routes is refused, and so are 100.64.0.0/10 and all of
+  IPv6, because a mesh VPN such as Tailscale gives a phone away from home
+  an address in either. A connection from any other address is closed
+  before a byte of HTTP. With a bind other than loopback, an entry that
+  holds the listener's own address or a loopback one is refused, since a
+  tunnel on the same PC would connect from either. It refuses the admin
+  token and a phone's token (401, even beside a good status token, in
+  words that never repeat a token), a token in the URL, every method but
+  GET, and every other path, `/api/ping` included, so a request without a
+  token learns nothing about the agent; it serves no page, no event
+  stream and no CORS, and at most 16 connections at once. When it cannot
+  start the agent runs on without it, says why on its console and in
+  `GET /api/status-tokens` (a new `status_listener` key beside the
+  tokens), and tries a taken port or a missing address again every 30
+  seconds. Reads there count as the token's use and stay out of the
+  console, as on the agent's own port. A refused request's small body is
+  read before the refusal, as on the agent's own port, so the client gets
+  the refusal rather than a reset connection. Switched on, the listener
+  warns on the console whenever `agent.bind` is anything but a loopback
+  address, since a network address puts the admin routes on that network
+  too. `docs/companion-services.md` has the settings, a Windows Firewall
+  rule scoped to the companion's address, and Docker on the same machine
+  or another. Proven by `test_agent.py` on this PC's own loopback
+  addresses (458 checks to 530 with the changes below); it has never run
+  on a real home network, no real companion has used it, and the firewall
+  rule and Docker Desktop's path have not been checked. (2026-12-10)
+- **The Windows app issues, lists and revokes status tokens.** A new
+  card in the Tools tab's Advanced Configuration area, behind the in-app
+  sign-in: a name, then the token shown once with a Copy button and a
+  sentence saying it will not be shown again (put away on Lock, on a
+  change of Drobo, on every reload of the card and when the window is
+  hidden to the tray); the issued tokens with when each was issued and
+  last used since the agent started, in local time; Revoke, after a
+  confirmation. It shows the status listener's state when the agent
+  reports it: off, listening with its address, port and allowed clients,
+  or why it is not, the agent's reason after a colon as on its console.
+  Copy asks Windows to keep the token out of clipboard history. A revoke
+  answered after the card was locked, reloaded or moved to another Drobo
+  is not reported on the card that replaced it, and one that got no
+  answer says it cannot tell whether the token was revoked and reads the
+  list again, which shows it. Each row's Revoke button tells a screen
+  reader which token it revokes, by name and issue date. Nothing on the
+  card reaches the Drobo. Its parsing and words live in
+  `StatusTokenText.cs`, checked in the app's own tests, including that the
+  app's error log never keeps a status token; the card itself has not yet
+  been seen on a Windows screen. (2026-12-10)
 - **A read-only status token for companion services.** Another program on
   your own machine or network can now read the Drobo's real capacity, its
   pack health and the alerts standing now, without the admin token. The
@@ -34,7 +92,10 @@ released. Every push to this repository carries this file.
   share reports is not real. Never put the agent on the internet for a
   companion, through a port forward, a reverse proxy or a tunnel that
   publishes it, even when the companion itself is reachable from away. No
-  app screen issues tokens yet. (2026-12-06)
+  app screen issues tokens yet. (2026-12-06; on 2026-12-10 the Windows app
+  gained a card that issues them, and a status token began reading each
+  alert's message as a fixed sentence: see the entries above and under
+  Changed.)
 - **The agent searches this PC's own networks when nothing else finds the
   Drobo.** On the maintainer's own PC, with a fresh clone and no address
   saved, the agent found no Drobo by mDNS, and the records showed that
@@ -168,6 +229,16 @@ released. Every push to this repository carries this file.
   are still to come: they need a Windows PC. (2026-11-08)
 
 ### Fixed
+- **A request target that is no URL is a 400, not a dropped
+  connection.** A GET or POST to the agent's own port whose target
+  Python cannot read as a URL (a `[` with no `]`, as in
+  `http://[::1/api/status`) raised an error in its handler: the agent
+  printed a traceback on its console and closed the connection with no
+  answer, and, the target being read first, a relayed one got no 403.
+  It is now a 400 whose `error` repeats nothing the request sent, its
+  connection closed, after the relayed-request check, so a relayed one
+  is still the 403; the new status listener answers such a target the
+  same way. Found in review; proven offline by `test_agent.py`. (2026-12-10)
 - **A hung installer lifecycle test now leaves a log.** On 2026-12-03 the
   lifecycle test of the network-search change ran into the installer
   job's 45-minute limit. The test writes its output to a file that is
@@ -483,6 +554,22 @@ released. Every push to this repository carries this file.
   to 351. (2026-11-06)
 
 ### Changed
+- **A status token reads each alert as a fixed sentence.** An alert's
+  message is written for the owner and can carry identity: a drive's
+  names its model, and the `unreachable` one ends with the driver's own
+  error, which can name the Drobo's serial, the serial and name of a
+  Drobo that answered in its place, addresses, ports, MAC addresses and
+  this PC's networks. Now a reader let in by a status token, on the
+  agent's own port or on the status listener, gets each alert's `key`,
+  `severity` and times as they are and a fixed sentence per alert kind as
+  its `message`, with at most a bay number, taken from the key and never
+  from the text; no percentages or temperatures, which `/api/capacity`
+  and `/api/health` carry exactly (every value those two answer is a
+  number, `true`, `false` or `null`, so neither carries identity). The
+  admin token, the Windows app and the browser dashboard keep the full
+  text. `test_agent.py` fails if `monitor.py` gains an alert key with no
+  sentence, or if the sentences and `docs/companion-services.md`'s table
+  differ. (2026-12-10)
 - **The iPhone app and the photo library moved to a separate project.**
   Roadmap Phases 3 (the iPhone upload app) and 4 (the Drobo Pix
   replacement) are now built in Drobo Pic REBORN, the maintainer's
@@ -666,6 +753,69 @@ released. Every push to this repository carries this file.
   and use the browser dashboard at http://127.0.0.1:7420, or switch Smart
   App Control off while testing. "Report problems" now links the form.
   The README's Installing section links the latest release. (2026-11-08)
+
+### Security
+- **The status listener's console never prints a token sent in a request
+  line.** The listener prints each refused request's line, and what it
+  hid of the URL left a token whole in several places: after the first
+  double quote, space or tab in the request target (`?"&status_token=`,
+  or a space before it, which is answered with a 400 that is printed
+  too), after `&` typed for `?` (`/api/capacity&status_token=`), as a
+  path segment (`/api/capacity/` and the token), or as a word of its own
+  before the HTTP version. The console now prints a request line only in
+  words it already knows: a standard method, one of the listener's three
+  paths, and the HTTP version. Everything else is printed as
+  `<redacted>`: whatever follows a path, and a whole target that is not
+  one of the three. Found in review before release; proven offline by
+  `test_agent.py`. (2026-12-10)
+- **The agent's console escapes control characters in a request line.**
+  The agent's own port printed each request line in its access log as
+  the client sent it, so a client could put terminal escape sequences
+  into the console testers are asked to copy into an issue: clear it,
+  recolour it, or hide lines from it. Every control character is now
+  printed as `\xNN`, and a backslash doubled so that one cannot be faked,
+  as Python's own HTTP server does and as the status listener already
+  did, through one function both ports share. Found in review; proven
+  offline by `test_agent.py`. (2026-12-10)
+- **The status listener keeps serving when its console fails.** The
+  listener prints its note about a refused address on the thread that
+  accepts connections, and a console that could not be written to (a
+  closed pipe, a full disk, a closed file) ended that thread at the first
+  stranger: the port stayed bound, `GET /api/status-tokens` still said
+  `"listening": true`, and no companion was answered again. A console
+  line that cannot be printed is now dropped, and the stranger is still
+  closed on with nothing sent. The listener's settings also no longer
+  raise an error when `config.json` gives `agent.port` as `Infinity`.
+  Found in review before release; proven offline by `test_agent.py`.
+  (2026-12-10)
+- **The agent refuses a request a proxy or tunnel relayed.** A tunnel
+  client or reverse proxy on the agent's own PC connects from
+  `127.0.0.1`, so a request it relayed from anywhere would look local.
+  Now a request carrying a header such a relay adds -- `Forwarded`, `Via`,
+  `X-Real-IP`, `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`,
+  `Fastly-Client-IP`, `CDN-Loop`, `X-Original-Forwarded-For`, and any
+  header starting `X-Forwarded-`, `CF-`, `Tailscale-` or `X-ARR-` -- is
+  answered 403 with `"reason": "relayed_request"`, on the agent's own
+  port and on the status listener, before any route runs (`/` and
+  `/api/ping` included), whatever its value, and its connection is closed
+  so a second request hidden in its body is never read. A header line
+  that cannot be read as one is a 400 and a `multipart/*` or `message/*`
+  request a 415, each closed the same way, because Python's parser would
+  hide a relay's header behind either. The `Host` header is not checked:
+  legitimate clients use many names for this PC (`127.0.0.1`,
+  `localhost`, `host.docker.internal`, its address, its name) and a
+  tunnel can rewrite it anyway. No client of the agent sends any of these
+  headers: not the Windows app, a browser, the launchers or an ordinary
+  request of the test suites, which send them only to check the refusal.
+  This is a guard against mistakes, not a lock: a proxy
+  set up to add none of these headers, or a raw port forward, is not
+  caught. Proven offline by `test_agent.py`. (2026-12-10)
+- **The access log scrubs a token whose parameter name is %-escaped**
+  (`?%74oken=`, `?status%5Ftoken=`), and does so in linear time: the
+  first version of that pattern let one 60,000-character query hold the
+  agent for about 27 seconds, a stall caught in review before it shipped,
+  and a check now sends that query to the main port while a status read
+  on the listener gets through. (2026-12-10)
 
 ## 1.2.0 -- 2026-11-05
 

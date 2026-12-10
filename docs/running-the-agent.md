@@ -19,6 +19,9 @@ and it's why the agent talks HTTP instead of being a library.
       |
       +---- Dashboard window   -- open it, close it, doesn't matter
       +---- companion service  -- reads the Drobo's health, nothing else
+      |
+      +---- status listener (off by default, :7421) -- a companion on
+                                another machine, three reads only
 ```
 
 What you get by splitting them:
@@ -120,6 +123,10 @@ for the Python that runs the agent (`pythonw.exe` for this task, `python.exe`
 in a terminal). That is about mDNS: the search of this PC's networks uses
 ordinary outgoing connections, which the firewall allows. Typing the Drobo's
 address in the app or the browser dashboard skips the search altogether.
+Allowing Python on Private lets it in on every port it listens on, on that
+profile, which is one more reason the status listener for companions checks
+each client's address itself (see
+[`companion-services.md`](companion-services.md#the-status-listener)).
 
 What still stops it at start-up is a device that answers but is provably not
 your Drobo (a different serial from the `expected_esa_id` in `config.json`),
@@ -199,7 +206,17 @@ ever speaks the Drobo protocol.**
 
 Another program can read the Drobo's health too, with a status token of its
 own that opens three read-only routes: see
-[`companion-services.md`](companion-services.md).
+[`companion-services.md`](companion-services.md). One on another machine
+reads them from the **status listener**, a separate port (7421) that is off
+until `config.json` switches it on, serves those three reads and nothing
+else, and lets in only the addresses listed there; see
+[The status listener](companion-services.md#the-status-listener). A
+container under Docker Desktop on this PC may use either port; see
+[Docker](companion-services.md#docker).
+`agent.bind` stays `127.0.0.1` for a companion: it never needs the whole
+agent on the network, and with the listener switched on the agent's console
+warns whenever `agent.bind` is anything but a loopback address. The agent
+refuses (403) a request a proxy or tunnel relayed, on both ports.
 
 ---
 

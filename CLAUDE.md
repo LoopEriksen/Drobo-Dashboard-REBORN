@@ -12,8 +12,9 @@ unless the user explicitly links them here.
 project, kept private; linked 2026-12-06). The link is at run time only: its
 photo server may read `GET /api/capacity`, `/api/health` and `/api/alerts`
 from this agent with a status token (`X-Status-Token`, see
-`docs/companion-services.md`), and nothing else is shared — no code, data or
-dependency. Never touch its repository from a session here, and copy nothing
+`docs/companion-services.md`), on the agent's own port or on the status-only
+listener when that is switched on, and nothing else is shared — no code, data
+or dependency. Never touch its repository from a session here, and copy nothing
 from it into this public one beyond its name and that description: no
 domain, host, port, path, link or design decision of its own. ROADMAP's
 Phases 3–4 moved to it the same day.
@@ -67,8 +68,8 @@ the divider is this project's own record and is not bound by that shape.
 | Piece | Status |
 |---|---|
 | **`Drobo5NDriver`** | **WORKING against the real device.** `sdk/drobo_nasd/esatm.py` reads the `DRINASD\0` status greeting nasd pushes on connect (no login) and returns a live Snapshot; `sysinfo.py` tops that up with real chassis temperature/uptime over the command channel. The agent serves real data with `"driver": "drobo5n"`. |
-| `agent/` + web dashboard | **Working** on real *or* simulated data. Test suites live in `agent/tests/`, `sdk/tests/` and `tools/test_*.py` (five), all passing — see `agent/README.md` for the suite list and `test_agent.py`'s current check count. Chassis temperature is wired end-to-end with its own alert thresholds, and performance is wired into `Drobo5NDriver` and ships (an earlier note here said "not yet wired" — false since the 2026-07-26 unparking; corrected 2026-08-21). Cache battery/fan/PSU still read UNKNOWN from the real device (see `ROADMAP.md`'s Parked section); the event log is fetched for real since 2026-08-21 (`eventlog.py`), its per-line format still undecoded. A read-only status token for companion services (`status_tokens.py`; three GET routes, issued and revoked with the admin token, SHA-256 stored) is **built and tested offline, dormant** since 2026-12-06 — no companion has used it yet. |
-| **`windows/DroboDashboardReborn/`** | **Built and launches** — native WPF app (.NET 10): five tabs — Shares (list, open/connect-as/disconnect, mount, in-app file browser, create/delete), Status (device/capacity/bays/volumes, health card, rebuild/double-degraded notice), Alerts (worst-first with coloured chips, indicator dot, calm empty state), Settings (The Drobo: read-only network config and versions; Preferences), Tools (versions, open web dashboard, copy diagnostics (masked for posting, with a labelled unmasked copy beside it), guide link, backup, Identify, DroboApps list with start/stop (not admin-gated), event log viewer, and the Advanced Configuration card behind an in-app admin/admin sign-in — a safety catch, not device security: brightness, spin-down, share access). Publishes self-contained (~155 MB exe). `dotnet run -c Release --project windows/DroboDashboardReborn`. WPF first (verifiable build); WinUI 3 later. |
+| `agent/` + web dashboard | **Working** on real *or* simulated data. Test suites live in `agent/tests/`, `sdk/tests/` and `tools/test_*.py` (five), all passing — see `agent/README.md` for the suite list and `test_agent.py`'s current check count. Chassis temperature is wired end-to-end with its own alert thresholds, and performance is wired into `Drobo5NDriver` and ships (an earlier note here said "not yet wired" — false since the 2026-07-26 unparking; corrected 2026-08-21). Cache battery/fan/PSU still read UNKNOWN from the real device (see `ROADMAP.md`'s Parked section); the event log is fetched for real since 2026-08-21 (`eventlog.py`), its per-line format still undecoded. A read-only status token for companion services (`status_tokens.py`; three GET routes, issued and revoked with the admin token, SHA-256 stored; each alert's message read as a fixed sentence per alert kind, `status_alerts.py`) is **built and tested offline, dormant** since 2026-12-06 — no companion has used it yet. Since 2026-12-10 a companion on another machine can read it from a **status-only listener** (`status_listener.py`, port 7421, **off by default**: one private IPv4 bind, an `allowed_clients` allow-list of loopback/RFC 1918/link-local addresses, 100.64.0.0/10 and IPv6 refused, never the admin token, no `/api/ping`), and both ports refuse (403) a request carrying a header a proxy or tunnel adds (`relayed_requests.py`). All of it is tested on loopback only and has never run on a real LAN. |
+| **`windows/DroboDashboardReborn/`** | **Built and launches** — native WPF app (.NET 10): five tabs — Shares (list, open/connect-as/disconnect, mount, in-app file browser, create/delete), Status (device/capacity/bays/volumes, health card, rebuild/double-degraded notice), Alerts (worst-first with coloured chips, indicator dot, calm empty state), Settings (The Drobo: read-only network config and versions; Preferences), Tools (versions, open web dashboard, copy diagnostics (masked for posting, with a labelled unmasked copy beside it), guide link, backup, Identify, DroboApps list with start/stop (not admin-gated), event log viewer, and the Advanced Configuration card behind an in-app admin/admin sign-in — a safety catch, not device security: brightness, spin-down, share access, and since 2026-12-10 a status-token card for companion services (issue, shown once; list; revoke after a confirmation; the status listener's state), not yet seen on a Windows screen). Publishes self-contained (~155 MB exe). `dotnet run -c Release --project windows/DroboDashboardReborn`. WPF first (verifiable build); WinUI 3 later. |
 | `sdk/drobo_nasd/discovery.py` | **Working at an address it is given; built, unverified with none** (regraded 2026-12-02). Reads the Drobo at a typed, saved or last-known address and confirms the candidate's `mESAID` against the expected serial (`IdentityMismatchError` if it doesn't match) before the driver trusts it — every real-hardware run found it this way. With no address it tries the `.local` hostname, mDNS `_nasd._tcp` (the OS's own choice and every private or self-assigned adapter, up to 8; three asks) and then, on by default, a bounded read-only search of this PC's own private networks (ARP neighbours, its /24, other adapters' /24s; a wider subnet only when the picker asks; 1024 addresses and 15 s per run). mDNS has never been seen to find a real Drobo, and the network search has not yet run on a real network. |
 | `sdk/drobo_nasd/` (commands/envelope/config_cmd/sysinfo) | **The command (send) path is solved and used routinely** — TCP 5001, `DRINETTM` framing, a 220-byte login carrying the device serial twice. `config_cmd.py` fetches real config; `sysinfo.py` fetches real temperature/uptime; `tools/nasd_sweep.py` and `tools/sweep_remainder.py` have swept 46 commands under a plain login across two sweeps, 2026-07-26/27 (`docs/command-surface.md`). The older speculative `client.py`/`framing.py` (`NasdHeader` candidates) predates this and was never reconciled with it — still cannot talk to real hardware, kept only for its own test coverage. |
 | **`START DROBO DASHBOARD.bat`** | Repo-root double-click launcher — starts the agent and launches the newest Windows app that `tools/find-app-exe.ps1` finds (installed copy, packaged build in `windows/dist/`, or a local build; newest file wins). Deliberately does not open the browser: the app's Tools tab has "Open web dashboard". |
@@ -93,7 +94,10 @@ the divider is this project's own record and is not bound by that shape.
 - **Never expose the Drobo or the agent to the internet.** No port forwarding.
   Remote access is Tailscale on a separate always-on box. That holds when a
   companion service is reachable from away: the companion may be, the agent
-  never is.
+  and its status listener never are, and a tunnel ends at the companion. Both
+  of the agent's ports refuse (403) a request a proxy or tunnel relayed; that
+  check and the listener's private-address rules are not loosened without
+  the maintainer.
 - **Packet captures may contain the Drobo password in plain text.** They are
   never committed; see `docs/captures/README.md`.
 - **There is a leftover share `ZZTESTZZ2` on the maintainer's unit** — created by the
@@ -170,9 +174,12 @@ docs/command-surface.md   every command swept on the command channel, and what a
 docs/running-the-agent.md running the agent at boot; how apps connect
 docs/testers-tasks.md     what needs hardware this project lacks, with read-only steps
 docs/accessing-your-files.md   the Shares guide the Windows app opens from its Tools tab; never move or rename it
-docs/companion-services.md     the status token and the keys a companion service may rely on (a test pins them)
+docs/companion-services.md     the status token, the status listener (settings, Windows Firewall, Docker), the refused relay headers, the fixed alert sentences, and the keys a companion service may rely on (tests pin them)
 agent/                    the always-on service (Python, stdlib only)
 agent/drobo_agent/status_tokens.py   the companion status-token store (SHA-256 only, beside the config)
+agent/drobo_agent/status_listener.py   the companion-only status listener (port 7421, off by default, allow-listed private addresses)
+agent/drobo_agent/relayed_requests.py  spots a request a proxy or tunnel relayed, so both ports refuse it
+agent/drobo_agent/status_alerts.py     the fixed alert sentences a status token reads
 agent/tests/              the ten agent test suites (sdk/tests/ holds the SDK's sixteen)
 sdk/drobo_nasd/           the protocol SDK (split out of the agent 2026-07-27)
 sdk/drobo_nasd/discovery.py   finds the Drobo by identity, no static IP
@@ -198,7 +205,8 @@ vendor/                   Drobo's own software, local only; only README.md is tr
 `api.py`'s on-demand routes (config reads and writes, DroboApps, DroboSync,
 the event log) call `sdk/drobo_nasd` directly, one request at a time. Nothing
 else in the agent speaks the protocol, and the protocol itself lives only in
-the SDK. Everything above deals in the plain shapes from `models.py`. Keep it
+the SDK. The status listener answers only from the monitor's last reading and
+never calls the SDK. Everything above deals in the plain shapes from `models.py`. Keep it
 that way — it's what lets the mock driver stand in for the real one.
 
 ## Commands
