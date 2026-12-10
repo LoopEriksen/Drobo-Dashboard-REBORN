@@ -64,9 +64,10 @@ jobs:
     name: Build the MSI and run its lifecycle test
     runs-on: windows-latest
     # Two self-contained publishes, two MSIs and three install cycles take
-    # well under half an hour; anything near this is a hung msiexec or a
-    # pause that waited for a key.
-    timeout-minutes: 45
+    # about five minutes. Thirty leaves the lifecycle step its fifteen and
+    # the steps after it time to print and upload. Until 2026-12-10 this
+    # was 45, and a job that hung held a runner for 55 minutes.
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
       msi_name: ${{ steps.version.outputs.msi_name }}
@@ -165,29 +166,108 @@ jobs:
       - name: Run the lifecycle test (install, launch, uninstall, upgrade)
         id: lifecycle
         shell: bash
-        # Well inside the job's 45 minutes, so a hung test still leaves
-        # time for the steps below to print its log and upload it. On
-        # 2026-12-03 the test ran into the job's own limit instead, the
-        # runner was stopped with the test's output still in the file
-        # and not yet printed, and no log of that job could be read.
-        timeout-minutes: 20
+        # Five runs of this job from 2026-11-08 to 2026-12-10 ran into
+        # the job's time limit and left no log at all, each ending 55
+        # minutes after it started. In the two on b085c9f, the only ones
+        # GitHub kept a step record of, this step was still running after
+        # its own 20-minute limit had passed: the runner never got to end
+        # the step. The three before them came before that limit; two of
+        # them were on commits that changed no code and had already
+        # passed. A whole run of the test takes about 40 seconds.
+        # Since 2026-12-10 the test runs in the background and this step
+        # watches it: the log is shown as it grows, each section but
+        # Preflight and the two Verify sections leaves a notice (notices
+        # go to GitHub while the step runs, so one that hangs still shows
+        # how far it got, where the runner survives to send them), and a
+        # test still running after 12 minutes is listed with every other
+        # process and stopped here, without waiting on the runner. To a
+        # file, not through tee, so the exit status read below is the
+        # test's own, as in tests.yml.
+        timeout-minutes: 15
         env:
           MSI_NAME: ${{ steps.version.outputs.msi_name }}
           UPGRADE_MSI_NAME: ${{ steps.version.outputs.upgrade_msi_name }}
         run: |
           log=windows/dist/installer-test.log
-          rc=0
-          # To a file, not through tee, so the exit code read here is the
-          # test's own, as in tests.yml.
+          watchdog_seconds=720
+          printed_lines=0
+
+          # Shows lines FIRST..LAST of the log as they are, then a notice
+          # for each section heading among them. At most ten notices per
+          # step: Preflight and the two Verify sections run no msiexec and
+          # launch nothing but a quick check of the bundled Python, so they
+          # leave none, and nine remain.
+          show_log_lines() {
+            sed -n "${1},${2}p" "$log"
+            sed -n "${1},${2}p" "$log" | tr -d '\r' \
+              | grep -E '^-- .* -- \([0-9:]+\)$' \
+              | grep -vE '^-- (Preflight|Verify )' \
+              | sed 's/^/::notice title=Installer lifecycle test reached::/' || true
+          }
+
+          # Complete lines only, so a heading is never cut in two.
+          print_new_log_lines() {
+            local line_count
+            [ -f "$log" ] || return 0
+            line_count=$(wc -l < "$log")
+            [ "$line_count" -gt "$printed_lines" ] || return 0
+            show_log_lines "$((printed_lines + 1))" "$line_count"
+            printed_lines=$line_count
+          }
+
+          # Once the test has ended: the rest, an unfinished last line too.
+          print_rest_of_log() {
+            if [ ! -f "$log" ]; then
+              echo "No lifecycle log was written."
+              return 0
+            fi
+            show_log_lines "$((printed_lines + 1))" '$'
+          }
+
+          stop_the_test() {
+            local test_winpid
+            echo "::error::The lifecycle test was still running after $watchdog_seconds seconds (a whole run takes about 40); listing every process, then stopping it."
+            timeout 120 powershell -NoProfile -Command \
+              'Get-CimInstance Win32_Process -OperationTimeoutSec 60 | Sort-Object CreationDate | Format-Table -AutoSize -Wrap ProcessId, ParentProcessId, Name, CreationDate, CommandLine | Out-String -Width 400' \
+              || echo "(the process list did not come back)"
+            test_winpid=$(cat "/proc/$test_pid/winpid" 2>/dev/null || true)
+            if [ -n "$test_winpid" ]; then
+              taskkill //F //T //PID "$test_winpid" || true
+            fi
+          }
+
           powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-installer.ps1 \
             -MsiPath "windows/dist/$MSI_NAME" \
             -UpgradeMsiPath "windows/dist/upgrade-test/$UPGRADE_MSI_NAME" \
-            > "$log" 2>&1 || rc=$?
-          cat "$log"
+            < /dev/null > "$log" 2>&1 &
+          test_pid=$!
+
+          # $SECONDS counts from this step's start.
+          test_stopped=false
+          while kill -0 "$test_pid" 2>/dev/null; do
+            print_new_log_lines
+            if [ "$SECONDS" -ge "$watchdog_seconds" ]; then
+              stop_the_test
+              test_stopped=true
+              break
+            fi
+            sleep 2
+          done
+          # Not waited on once stopped: a process that would not die would
+          # hold this step as the runner was held before.
+          rc=stopped
+          if [ "$test_stopped" = false ]; then
+            rc=0
+            wait "$test_pid" || rc=$?
+          fi
+          print_rest_of_log
           : > windows/dist/installer-test.printed
 
-          result=$(grep -E '^(ALL PASS \(|[0-9]+ FAILURES \(of )' "$log" | tail -1 | tr -d '\r')
-          licence=$(grep -E '^  (PASS|FAIL)  LICENSE present in the install folder' "$log" | tr -d '\r')
+          # `|| true`: under the step's -e -o pipefail, a grep that finds
+          # nothing ended the script right here, before the summary and the
+          # errors below could say what was missing (until 2026-12-10).
+          result=$(grep -E '^(ALL PASS \(|[0-9]+ FAILURES \(of )' "$log" | tail -1 | tr -d '\r' || true)
+          licence=$(grep -E '^  (PASS|FAIL)  LICENSE present in the install folder' "$log" | tr -d '\r' || true)
           echo
           echo "== summary =="
           echo "test-installer.ps1: ${result:-no result line}, exit $rc"
@@ -199,6 +279,10 @@ jobs:
               echo "${licence:-no LICENSE check ran}"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$test_stopped" = true ]; then
+            echo "::error::The lifecycle test was stopped after $watchdog_seconds seconds; its log as far as it got, and every process then running, are above."
+            exit 1
           fi
           if [ "$rc" -ne 0 ]; then
             echo "::error::The installer lifecycle test failed; see the FAIL lines above."

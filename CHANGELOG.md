@@ -239,6 +239,40 @@ released. Every push to this repository carries this file.
   connection closed, after the relayed-request check, so a relayed one
   is still the 403; the new status listener answers such a target the
   same way. Found in review; proven offline by `test_agent.py`. (2026-12-10)
+- **The installer lifecycle test can no longer restart the machine it
+  runs on, and a stuck one is stopped with a trail.** Every msiexec call
+  in `windows/test-installer.ps1` is quiet, and a quiet Windows Installer
+  that needs a restart, because a file it must replace or delete is in
+  use, can restart the machine by itself. The test passed neither
+  `/norestart` nor `REBOOT=ReallySuppress`, so a tester running it by
+  hand could have had their PC restart without warning. It now passes
+  both: such an install or uninstall exits 3010 and fails its "exit code
+  is 0" check, printing the lines of msiexec's log that name the file and
+  the process holding it. msiexec is waited on for at most ten minutes
+  instead of without limit, each process query for at most 30 seconds,
+  and stopping the app and the agent before an uninstall waits until
+  both have exited (at most 15 seconds) instead of a fixed 0.8. In CI,
+  five runs of the installer job from 2026-11-08 to 2026-12-10 ran into
+  the job's 45-minute limit and left no log, each ending exactly 55
+  minutes after it started: two on the companion listener's commit, one
+  the first run of the network-search change (whose code passed an hour
+  later), and two on commits that changed no code and had already
+  passed on the working branch. In the two on the companion listener's
+  commit the lifecycle step was still running past the 20-minute limit
+  the 2026-12-03 fix below gave it, so that fix never caught them; the
+  three earlier runs came before that limit. Their cause is unproven; a
+  quiet msiexec restarting the runner is the leading suspect. The step
+  now runs the test in the background and watches it: it shows the log
+  as it grows, leaves a notice at each section but Preflight and the two
+  Verify sections, and after 12 minutes lists every process and stops
+  the test itself. The job's limit drops from 45 minutes to 30. The step
+  also ended silently when the log held no result line, before its
+  summary and error could say so; it now prints both. None of this had
+  run on Windows when it was written: the step was tried only on Linux
+  with a stand-in for PowerShell, so the installer job on this push is
+  its first run, and the restart-reason lines and the 12-minute stop
+  run only when an install needs a restart or the test hangs.
+  (2026-12-10)
 - **A hung installer lifecycle test now leaves a log.** On 2026-12-03 the
   lifecycle test of the network-search change ran into the installer
   job's 45-minute limit. The test writes its output to a file that is

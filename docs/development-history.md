@@ -1815,7 +1815,9 @@ code was right; the words are corrected.
 **The first push, 2026-12-03.** Style, lint, the guard and every test
 suite passed on the pushed head (31 of 31 Python suites, the Windows
 app's 271 checks), but the installer job's lifecycle test, which had
-taken three to four minutes on every earlier run, was still running
+taken three to four minutes on every earlier run (this record said so
+until 2026-12-10, when GitHub's record showed two jobs on 2026-11-08
+had run out the 45-minute limit the same way), was still running
 when the job hit its 45-minute limit. Nothing of it could be read: the
 test's output goes to a file that the step prints only when the test
 ends, the runner was stopped first, and GitHub kept no log of the job
@@ -1962,6 +1964,42 @@ agent's own tests on this PC's loopback addresses, and the listener has
 never run on a real home network, behind Windows Firewall or under Docker
 Desktop, and no companion has used it yet. The card has not yet been
 seen on a Windows screen.
+
+**The push, 2026-12-10.** Style, lint, the guard and every test suite
+passed on the pushed head, but the installer job ran into its 45-minute
+limit twice, a re-run included, with the lifecycle step still running
+past its own 20-minute limit, and GitHub kept no log of either; the
+same job on the previous head passed in four minutes the same evening.
+Four readers each traced one cause through the test's real sequence
+(the agent, the app, the processes the test starts, the requests it
+sends) and found nothing in the change that reaches the installer job;
+the agent at this head, run with the test's own config, answered every
+request the test sends as before. GitHub's own record then showed the
+same failure, each job ending exactly 55 minutes after it started, on
+three earlier runs: two on 2026-11-08, on commits that changed no code
+and had each already passed on the working branch, and one on
+2026-12-03, the first run of the network-search change, whose code
+passed an hour later. Five of 27 attempts. In both attempts on this
+head the runner did not do what it does when a step's limit passes
+(stop the step's processes, close the step, run the steps after it),
+which points at the machine, not at a wait in the test, and is why the
+2026-12-03 fix, which relied on that limit, never caught them; the
+three earlier runs came before that limit, and GitHub kept no step
+record of them. Against the machine: none of the five carries GitHub's
+notice that a runner lost contact or was shut down, only the one that
+the job ran past its time. The one documented way this test can take a
+machine away is its own: every msiexec call was quiet with no
+`/norestart`, and a quiet Windows Installer that needs a restart
+restarts by itself. That stays unproven, since no hung run left a word,
+so it was fixed and instrumented together: the test now forbids the
+restart and fails naming the file and process that would have caused
+one, puts a limit on every msiexec wait and process query, and lets the
+app and the agent exit fully before an uninstall; the workflow runs the
+test in the background, leaves a notice at each section that does more
+than check, and stops a test still running after 12 minutes. None of it
+had run on Windows when this was written: the workflow step was tried
+on Linux with a stand-in for PowerShell, and the push's own installer
+job is its first real run.
 
 ## The principles that emerged
 

@@ -126,9 +126,44 @@ function Get-ArpEntry {
         Select-Object -First 1
 }
 
+# msiexec's exit statuses for "done, but Windows must restart to finish":
+# 3010 a restart is needed, 1641 one was started.
+$script:msiRestartExitCodes = @(3010, 1641)
+
+# Every msiexec call is quiet (/qn), and a quiet Windows Installer that
+# needs a restart -- a file it must replace or delete is still in use --
+# can restart the machine by itself. /norestart and REBOOT=ReallySuppress
+# forbid that: msiexec then exits 3010 and the caller's "exit code is 0"
+# check fails, naming what held the file, instead of the machine going
+# away. Until 2026-12-10 neither was passed, so a tester running this by
+# hand could have had their PC restart under them. Five of the CI job's
+# runs from 2026-11-08 to 2026-12-10 ran out the job's time limit and left
+# no log; this is the leading suspect, not a proven cause.
+#
+# No -Wait either: in Windows PowerShell 5.1 it waits for every process
+# msiexec's tree starts and has no limit. Ten minutes is far past any
+# install or uninstall here (seconds in every recorded run).
 function Invoke-Msi([string[]]$MsiArgs, [string]$Log) {
-    $proc = Start-Process msiexec.exe -ArgumentList ($MsiArgs + @('/qn', '/l*v', "`"$Log`"")) -Wait -PassThru -NoNewWindow
+    $quietArgs = @('/qn', '/norestart', 'REBOOT=ReallySuppress', '/l*v', "`"$Log`"")
+    $proc = Start-Process msiexec.exe -ArgumentList ($MsiArgs + $quietArgs) -PassThru -NoNewWindow
+    $null = $proc.Handle   # without this, ExitCode can read empty once it has exited
+    if (-not $proc.WaitForExit(600000)) {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        return 'no exit after 10 minutes'
+    }
+    if ($script:msiRestartExitCodes -contains $proc.ExitCode) {
+        Show-MsiRestartReason $Log
+    }
     return $proc.ExitCode
+}
+
+# What made msiexec want a restart, from its verbose log: Restart Manager
+# and the "in use" lines name the file and the process holding it.
+function Show-MsiRestartReason([string]$Log) {
+    Write-Host "      msiexec wants a restart to finish; what its log says about it:" -ForegroundColor Yellow
+    Select-String -LiteralPath $Log -Pattern 'RESTART MANAGER|in use|Info 1603|Info 1903|ReplacedInUseFiles|ScheduleReboot' -ErrorAction SilentlyContinue |
+        Select-Object -First 20 |
+        ForEach-Object { Write-Host "        $($_.Line.Trim())" }
 }
 
 function Stop-Product {
@@ -136,10 +171,28 @@ function Stop-Product {
     # msiexec cannot remove files that are in use. The agent is a python.exe
     # whose executable lives under the install folder; nothing else matches.
     Get-Process -Name 'DroboDashboardReborn' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($InstallRoot, [System.StringComparison]::OrdinalIgnoreCase) } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Start-Sleep -Milliseconds 800
+    Get-ProductPythonProcesses | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Wait-ProductGone
+}
+
+function Get-ProductPythonProcesses {
+    @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -OperationTimeoutSec 30 -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($InstallRoot, [System.StringComparison]::OrdinalIgnoreCase) })
+}
+
+# A killed process lets go of its files only once it has fully exited, and
+# until 2026-12-10 a fixed 0.8 s sleep stood in for that, with msiexec /x
+# about two seconds behind. Now it waits until the app and the agent are
+# gone, at most 15 s, and says so if one is not.
+function Wait-ProductGone {
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        $left = @(Get-Process -Name 'DroboDashboardReborn' -ErrorAction SilentlyContinue) + @(Get-ProductPythonProcesses)
+        if ($left.Count -eq 0) { return }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
+    Write-Host "      still running 15 s after being stopped:" -ForegroundColor Yellow
+    $left | ForEach-Object { Write-Host "        $($_.Name) $(if ($_.ProcessId) { $_.ProcessId } else { $_.Id })" }
 }
 
 # Both helpers below return a list, but PowerShell unrolls a function's
@@ -153,7 +206,7 @@ function Stop-Product {
 # the launcher also runs that python.exe for a moment to read the port from
 # config.json, and that is not an agent.
 function Get-AgentProcesses {
-    @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+    @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -OperationTimeoutSec 30 -ErrorAction SilentlyContinue |
         Where-Object {
             $_.ExecutablePath -and $_.ExecutablePath.StartsWith($InstallRoot, [System.StringComparison]::OrdinalIgnoreCase) -and
             $_.CommandLine -match 'run_agent\.py'
@@ -164,7 +217,7 @@ function Get-AgentProcesses {
 # starts. A second one is what a launcher that started a second agent leaves
 # behind, for at least the ten seconds Run-Agent.bat shows "already running".
 function Get-AgentWindows {
-    @(Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -ErrorAction SilentlyContinue |
+    @(Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" -OperationTimeoutSec 30 -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match 'Run-Agent\.bat' })
 }
 
@@ -475,7 +528,7 @@ if (Test-Path $launcherBat) {
         Check "ping reports the agent version" ($pingBody -match '"version"') $pingBody
     }
 
-    $agentProc = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+    $agentProc = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -OperationTimeoutSec 30 -ErrorAction SilentlyContinue |
         Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($InstallRoot, [System.StringComparison]::OrdinalIgnoreCase) } |
         Select-Object -First 1
     Check "the agent process is the BUNDLED python.exe, not a system one" ($null -ne $agentProc) "no python.exe running from $InstallRoot"
