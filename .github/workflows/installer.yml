@@ -291,6 +291,52 @@ jobs:
             fi
           }
 
+          # A sampler beside the test (2026-12-11): about every second, a
+          # status of its own with the free memory, the process that used
+          # the most CPU since the last sample, the largest process and
+          # the log's last line. Every run that hung on 2026-12-11 stopped
+          # within seconds of "Second launch" starting, with nothing sent
+          # after, and this is the finest view of those seconds that can
+          # leave the machine. A whole test takes about 40 seconds, so
+          # this is some 30 statuses a run. It is a separate process, so it reports even if the
+          # watcher below stops, and it ends when the stop file appears,
+          # after 15 minutes, or when the step ends.
+          sampler_script="$RUNNER_TEMP/sample-machine.ps1"
+          sampler_stop_file="$RUNNER_TEMP/sample-machine.stop"
+          rm -f "$sampler_stop_file"
+          cat > "$sampler_script" <<'SAMPLER'
+          param([string]$LogPath, [string]$StopFile)
+          $ErrorActionPreference = 'Continue'
+          $statusUri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/statuses/$env:GITHUB_SHA"
+          $statusHeaders = @{ Authorization = "Bearer $env:GITHUB_API_TOKEN"; Accept = 'application/vnd.github+json' }
+          $context = "installer lifecycle sampler, run $env:GITHUB_RUN_ID.$env:GITHUB_RUN_ATTEMPT"
+          $cpuSecondsBefore = @{}
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          while (-not (Test-Path -LiteralPath $StopFile) -and $clock.Elapsed.TotalMinutes -lt 15) {
+              $freeMegabytes = (Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5).FreePhysicalMemory / 1KB
+              $processes = @(Get-Process)
+              $busiest = ''; $busiestSeconds = 0.0
+              foreach ($process in $processes) {
+                  if ($null -eq $process.CPU) { continue }
+                  $key = "$($process.Id)"
+                  $before = if ($cpuSecondsBefore.ContainsKey($key)) { $cpuSecondsBefore[$key] } else { $process.CPU }
+                  if ($process.CPU - $before -gt $busiestSeconds) { $busiestSeconds = $process.CPU - $before; $busiest = $process.ProcessName }
+                  $cpuSecondsBefore[$key] = $process.CPU
+              }
+              $largest = $processes | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
+              $logText = Get-Content -LiteralPath $LogPath -Raw -ErrorAction SilentlyContinue
+              $lines = @("$logText" -split "`r?`n" | Where-Object { $_.Trim() })
+              $lastLine = if ($lines.Count) { $lines[-1].Trim() } else { '' }
+              $description = '{0:N0}s free {1:N0}MB cpu {2} {3:N1}s big {4} {5:N0}MB | {6}' -f $clock.Elapsed.TotalSeconds, $freeMegabytes, $busiest, $busiestSeconds, $largest.ProcessName, ($largest.WorkingSet64 / 1MB), $lastLine
+              if ($description.Length -gt 140) { $description = $description.Substring(0, 140) }
+              $body = @{ state = 'pending'; context = $context; description = $description } | ConvertTo-Json -Compress
+              try { $null = Invoke-RestMethod -Method Post -Uri $statusUri -Headers $statusHeaders -Body $body -TimeoutSec 5 } catch { }
+              Start-Sleep -Milliseconds 1000
+          }
+          SAMPLER
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$sampler_script" \
+            -LogPath "$log" -StopFile "$sampler_stop_file" < /dev/null > /dev/null 2>&1 &
+
           powershell -NoProfile -ExecutionPolicy Bypass -File windows/test-installer.ps1 \
             -MsiPath "windows/dist/$MSI_NAME" \
             -UpgradeMsiPath "windows/dist/upgrade-test/$UPGRADE_MSI_NAME" \
@@ -321,6 +367,7 @@ jobs:
             rc=0
             wait "$test_pid" || rc=$?
           fi
+          : > "$sampler_stop_file"
           print_rest_of_log
           : > windows/dist/installer-test.printed
 

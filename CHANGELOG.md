@@ -253,7 +253,23 @@ released. Every push to this repository carries this file.
   that hangs shows where it stopped and what the machine looked like
   just before. The job gains `statuses: write` for this and nothing
   else. Tried only on Linux with stand-ins for PowerShell and curl.
-  (2026-12-11)
+  Its first six runs, the same morning, went four passed and two hung,
+  and both hung trails end the same way: a status saying the test had
+  reached "Second launch while the first agent runs", about three
+  seconds after that section began, then nothing at all, the step's
+  own heartbeat included; a passing run gets through the whole section
+  in about two seconds. The same morning six runs of the code before
+  the companion listener's commit, side by side on the same runner
+  image, went five passed and one hung, against four of six hung on
+  the working branch: the change makes a freeze that was already there
+  far more likely, and what freezes stops the whole machine, or at
+  least everything it sends. The step now also runs a sampler beside
+  the test, its own process, which about every second sets a status of
+  its own with the free memory, the process that used the most CPU
+  since the last sample, the largest process and the test log's last
+  line, so the next freeze shows which step it happened in and whether
+  memory ran out. Not yet run on Windows; tried on Linux under
+  PowerShell 7 against a stand-in for GitHub. (2026-12-11)
 - **The installer lifecycle test can no longer restart the machine it
   runs on, and a stuck one is stopped with a trail.** Every msiexec call
   in `windows/test-installer.ps1` is quiet, and a quiet Windows Installer

@@ -2018,6 +2018,24 @@ runner surviving: a commit status, set at each section and every 20
 seconds with the free memory and the three largest processes, which
 GitHub records the moment it is sent.
 
+**Where it stops, 2026-12-11.** The side-by-side runs went five of six
+passed for `main` and two of six for the working branch: the freeze is
+older than the companion listener, and the companion listener makes it
+far more likely. The trail answered the other question. Of six runs of
+the commit that sets statuses, two hung, and both trails end on the
+status for "Second launch while the first agent runs", posted about
+three seconds after that section began; nothing came after it, not the
+step's own heartbeat due a few seconds later, while passing runs got
+through the whole section in about two seconds. In those seconds the
+test runs the launcher again, which asks the agent with `curl` and
+opens a second copy of the app, counts processes, and starts a second
+agent by hand that must close with exit status 3. The network search,
+the first suspect for anything that floods a network, does not run
+there: the simulated Drobo has none. A sampler was added to post a
+status about every second with the free memory and the busiest and
+largest processes, and three readers set to trace those seconds
+through the change's code.
+
 ## The principles that emerged
 
 None of these were written down first. Each was learned.
