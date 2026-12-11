@@ -239,6 +239,21 @@ released. Every push to this repository carries this file.
   connection closed, after the relayed-request check, so a relayed one
   is still the 403; the new status listener answers such a target the
   same way. Found in review; proven offline by `test_agent.py`. (2026-12-10)
+- **A hung installer run leaves its trail on the commit.** The first
+  four runs of the watched lifecycle step, on 2026-12-10, went two
+  passed and two hung exactly as before: the step's 12-minute stop never
+  ran, the job ran out its new 30-minute limit, and not one of its
+  section notices reached GitHub, while a passing run showed all nine.
+  So the runner itself stopped, not only the test, and a notice from a
+  step that never ends is never shown. The step now also sets a status
+  on the commit, one context per run: when it starts, at each section
+  ("reached <section> at <time>"), every 20 seconds with the free memory
+  and the three largest processes, and when it ends, saying what the
+  step decided. A status reaches GitHub the moment it is sent, so a run
+  that hangs shows where it stopped and what the machine looked like
+  just before. The job gains `statuses: write` for this and nothing
+  else. Tried only on Linux with stand-ins for PowerShell and curl.
+  (2026-12-11)
 - **The installer lifecycle test can no longer restart the machine it
   runs on, and a stuck one is stopped with a trail.** Every msiexec call
   in `windows/test-installer.ps1` is quiet, and a quiet Windows Installer

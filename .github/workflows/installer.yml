@@ -68,6 +68,14 @@ jobs:
     # the steps after it time to print and upload. Until 2026-12-10 this
     # was 45, and a job that hung held a runner for 55 minutes.
     timeout-minutes: 30
+    # statuses: write only so the lifecycle step can leave its progress on
+    # the commit (2026-12-11). A commit status reaches GitHub the moment
+    # it is sent. A notice from a step that never ends was never shown:
+    # the runs that hung on 2026-12-10 left none, while a passing run
+    # showed all nine.
+    permissions:
+      contents: read
+      statuses: write
     outputs:
       version: ${{ steps.version.outputs.version }}
       msi_name: ${{ steps.version.outputs.msi_name }}
@@ -187,10 +195,43 @@ jobs:
         env:
           MSI_NAME: ${{ steps.version.outputs.msi_name }}
           UPGRADE_MSI_NAME: ${{ steps.version.outputs.upgrade_msi_name }}
+          GITHUB_API_TOKEN: ${{ github.token }}
         run: |
           log=windows/dist/installer-test.log
           watchdog_seconds=720
+          heartbeat_seconds=20
           printed_lines=0
+          last_section=Preflight
+          progress_context="installer lifecycle progress, run $GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+
+          # A commit status per section and a heartbeat every 20 seconds,
+          # each sent at once, so a run that hangs shows on the commit
+          # where it stopped and what the machine looked like just
+          # before. One context per run, so runs of one commit do not
+          # overwrite each other; GET .../commits/<sha>/statuses lists
+          # every one sent. A status that cannot be sent is skipped.
+          post_progress() {
+            local state="$1"
+            local description="${2:0:140}"
+            description=${description//\\/\/}
+            description=${description//\"/\'}
+            curl --silent --show-error --max-time 10 --output /dev/null \
+              -X POST \
+              -H "Authorization: Bearer $GITHUB_API_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+              -d "{\"state\":\"$state\",\"context\":\"$progress_context\",\"description\":\"$description\"}" \
+              || true
+          }
+
+          # Free memory and the three largest processes, in one line. The
+          # $ signs are PowerShell's own, so the script is single-quoted.
+          # shellcheck disable=SC2016
+          machine_state() {
+            timeout 20 powershell -NoProfile -Command \
+              '$os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 10; $largest = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 3 | ForEach-Object { "{0} {1:N0}MB" -f $_.ProcessName, ($_.WorkingSet64 / 1MB) }; "free {0:N0}MB; {1}" -f ($os.FreePhysicalMemory / 1KB), ($largest -join ", ")' \
+              2>/dev/null | tr -d '\r' || echo "machine state not read"
+          }
 
           # Shows lines FIRST..LAST of the log as they are, then a notice
           # for each section heading among them. At most ten notices per
@@ -203,6 +244,20 @@ jobs:
               | grep -E '^-- .* -- \([0-9:]+\)$' \
               | grep -vE '^-- (Preflight|Verify )' \
               | sed 's/^/::notice title=Installer lifecycle test reached::/' || true
+            post_section_progress "$1" "$2"
+          }
+
+          # Every section heading among lines FIRST..LAST, as a status
+          # each: "reached <section> at <clock time>".
+          post_section_progress() {
+            local headings section clock_time
+            headings=$(sed -n "${1},${2}p" "$log" | tr -d '\r' \
+              | sed -nE 's/^-- (.*) -- \(([0-9:]+)\)$/\1|\2/p')
+            while IFS='|' read -r section clock_time; do
+              [ -n "$section" ] || continue
+              last_section=$section
+              post_progress pending "reached $section at $clock_time"
+            done <<< "$headings"
           }
 
           # Complete lines only, so a heading is never cut in two.
@@ -243,9 +298,15 @@ jobs:
           test_pid=$!
 
           # $SECONDS counts from this step's start.
+          post_progress pending "started; $(machine_state)"
+          next_heartbeat=$heartbeat_seconds
           test_stopped=false
           while kill -0 "$test_pid" 2>/dev/null; do
             print_new_log_lines
+            if [ "$SECONDS" -ge "$next_heartbeat" ]; then
+              post_progress pending "${SECONDS}s, in ${last_section:0:40}; $(machine_state)"
+              next_heartbeat=$((SECONDS + heartbeat_seconds))
+            fi
             if [ "$SECONDS" -ge "$watchdog_seconds" ]; then
               stop_the_test
               test_stopped=true
@@ -280,24 +341,30 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [ "$test_stopped" = true ]; then
-            echo "::error::The lifecycle test was stopped after $watchdog_seconds seconds; its log as far as it got, and every process then running, are above."
+          # The commit's last status for this run says what this step
+          # decides, with the error that decided it.
+          fail_step() {
+            echo "::error::$1"
+            post_progress failure "ended after ${SECONDS}s, exit $rc: $1"
             exit 1
+          }
+          if [ "$test_stopped" = true ]; then
+            fail_step "The lifecycle test was stopped after $watchdog_seconds seconds; its log as far as it got, and every process then running, are above."
           fi
           if [ "$rc" -ne 0 ]; then
-            echo "::error::The installer lifecycle test failed; see the FAIL lines above."
-            exit 1
+            fail_step "The installer lifecycle test failed; see the FAIL lines above."
           fi
           # Same rule as tests.yml: success without the summary line means
           # the script ended without running its checks.
           case "$result" in
             "ALL PASS ("*) ;;
-            *) echo "::error::The lifecycle test exited 0 without reporting ALL PASS."; exit 1 ;;
+            *) fail_step "The lifecycle test exited 0 without reporting ALL PASS." ;;
           esac
           case "$licence" in
             "  PASS  "*) ;;
-            *) echo "::error::The LICENSE check did not pass."; exit 1 ;;
+            *) fail_step "The LICENSE check did not pass." ;;
           esac
+          post_progress success "ended after ${SECONDS}s: $result"
 
       # For a test that did not finish by itself (its timeout, or a
       # cancel). The step above prints the log when the test ends and

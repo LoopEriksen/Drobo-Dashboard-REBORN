@@ -2001,6 +2001,23 @@ had run on Windows when this was written: the workflow step was tried
 on Linux with a stand-in for PowerShell, and the push's own installer
 job is its first real run.
 
+**The watched step's first runs, 2026-12-10 and -11.** The push and
+three runs started by hand on the same commit went two passed and two
+hung. The hung two ran out the new 30-minute limit with the lifecycle
+step still running: its own 12-minute stop never ran, and not one of its
+notices reached GitHub, though a passing run showed all nine. Whatever
+stops these runs stops the runner with them, so nothing inside the job
+can be relied on to report it, and a notice is shown only when its step
+ends. The runner image was the same version on the passing runs of
+2026-12-06 and on these. Four of six attempts on the companion commit
+and the one after it had now hung, against three of 21 before, so the
+next morning six runs of `main` (the code before the companion commit)
+and six of the working branch were started side by side on the same
+image, and the step was given a channel that does not depend on the
+runner surviving: a commit status, set at each section and every 20
+seconds with the free memory and the three largest processes, which
+GitHub records the moment it is sent.
+
 ## The principles that emerged
 
 None of these were written down first. Each was learned.
