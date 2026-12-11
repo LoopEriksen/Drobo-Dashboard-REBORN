@@ -136,15 +136,31 @@ $script:msiRestartExitCodes = @(3010, 1641)
 # forbid that: msiexec then exits 3010 and the caller's "exit code is 0"
 # check fails, naming what held the file, instead of the machine going
 # away. Until 2026-12-10 neither was passed, so a tester running this by
-# hand could have had their PC restart under them. Five of the CI job's
-# runs from 2026-11-08 to 2026-12-10 ran out the job's time limit and left
-# no log; this is the leading suspect, not a proven cause.
+# hand could have had their PC restart under them.
+#
+# MSIRESTARTMANAGERCONTROL=Disable stops a quiet msiexec from closing
+# programs itself. Microsoft's Restart Manager documentation says a quiet
+# installation "always shut[s] down applications and services" holding a
+# file it must remove, and that Restart Manager "sends a CTRL_C_EVENT
+# notification to console applications". Windows delivers a Ctrl+C to
+# every process attached to that console, not only the one holding the
+# file. On a GitHub runner the console belongs to the runner itself, so
+# one console program holding a product file for a second as msiexec /x
+# began would end the runner, the test and everything else on it. That is
+# the explanation that fits the CI runs that ran out the job's time limit
+# and left no log (2026-11-08 onwards): the five traced second by second,
+# on 2026-12-11, all went silent within about two seconds of an uninstall
+# starting. It is not yet proven. Now nothing is shut down: the test
+# waits for the files to be let go of first (Wait-ProductFilesReleased),
+# and a file still in use makes msiexec exit 3010, failing its check and
+# naming the holder, instead of the machine going quiet.
 #
 # No -Wait either: in Windows PowerShell 5.1 it waits for every process
 # msiexec's tree starts and has no limit. Ten minutes is far past any
 # install or uninstall here (seconds in every recorded run).
 function Invoke-Msi([string[]]$MsiArgs, [string]$Log) {
-    $quietArgs = @('/qn', '/norestart', 'REBOOT=ReallySuppress', '/l*v', "`"$Log`"")
+    Wait-ProductFilesReleased
+    $quietArgs = @('/qn', '/norestart', 'REBOOT=ReallySuppress', 'MSIRESTARTMANAGERCONTROL=Disable', '/l*v', "`"$Log`"")
     $proc = Start-Process msiexec.exe -ArgumentList ($MsiArgs + $quietArgs) -PassThru -NoNewWindow
     $null = $proc.Handle   # without this, ExitCode can read empty once it has exited
     if (-not $proc.WaitForExit(600000)) {
@@ -193,6 +209,188 @@ function Wait-ProductGone {
     } while ((Get-Date) -lt $deadline)
     Write-Host "      still running 15 s after being stopped:" -ForegroundColor Yellow
     $left | ForEach-Object { Write-Host "        $($_.Name) $(if ($_.ProcessId) { $_.ProcessId } else { $_.Id })" }
+}
+
+# Which processes hold the product's files, asked of Windows Restart
+# Manager: the same question msiexec asks before it removes them, and the
+# answer it would act on. Asking shuts nothing down. Each holder is
+# described with its process id and Restart Manager's kind for it, so a
+# "console" holder -- the kind that gets a Ctrl+C -- is named as one.
+$script:restartManagerQuerySource = @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using FileTime = System.Runtime.InteropServices.ComTypes.FILETIME;
+
+public static class RestartManagerQuery
+{
+    const int ErrorMoreData = 234;
+    const int MaxAppNameLength = 255;
+    const int MaxServiceNameLength = 63;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct UniqueProcess
+    {
+        public int ProcessId;
+        public FileTime ProcessStartTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct ProcessInfo
+    {
+        public UniqueProcess Process;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = MaxAppNameLength + 1)]
+        public string AppName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = MaxServiceNameLength + 1)]
+        public string ServiceShortName;
+        public int ApplicationType;
+        public uint AppStatus;
+        public uint TerminalSessionId;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool Restartable;
+    }
+
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+    static extern int RmStartSession(out uint sessionHandle, int sessionFlags, string sessionKey);
+
+    [DllImport("rstrtmgr.dll")]
+    static extern int RmEndSession(uint sessionHandle);
+
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+    static extern int RmRegisterResources(uint sessionHandle, uint fileCount, string[] fileNames,
+        uint processCount, UniqueProcess[] processes, uint serviceCount, string[] serviceNames);
+
+    [DllImport("rstrtmgr.dll")]
+    static extern int RmGetList(uint sessionHandle, out uint processCountNeeded, ref uint processCount,
+        [In, Out] ProcessInfo[] processes, ref uint rebootReasons);
+
+    // Restart Manager's RM_APP_TYPE values 0 to 5, by index.
+    static readonly string[] ApplicationKindNames =
+        { "unknown kind", "window", "other window", "service", "Explorer", "console" };
+
+    public static string[] ListHolders(string[] filePaths)
+    {
+        uint sessionHandle;
+        int result = RmStartSession(out sessionHandle, 0, Guid.NewGuid().ToString());
+        if (result != 0) { throw new System.ComponentModel.Win32Exception(result); }
+        try
+        {
+            result = RmRegisterResources(sessionHandle, (uint)filePaths.Length, filePaths, 0, null, 0, null);
+            if (result != 0) { throw new System.ComponentModel.Win32Exception(result); }
+            return DescribeHolders(ReadHolderList(sessionHandle));
+        }
+        finally
+        {
+            RmEndSession(sessionHandle);
+        }
+    }
+
+    // The list can grow between asking its length and reading it, so this
+    // asks again with the larger length, a few times at most.
+    static ProcessInfo[] ReadHolderList(uint sessionHandle)
+    {
+        ProcessInfo[] holders = null;
+        uint holderCount = 0;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            uint holdersNeeded;
+            uint rebootReasons = 0;
+            int result = RmGetList(sessionHandle, out holdersNeeded, ref holderCount, holders, ref rebootReasons);
+            if (result == 0) { return holders == null ? new ProcessInfo[0] : CopyFirst(holders, holderCount); }
+            if (result != ErrorMoreData) { throw new System.ComponentModel.Win32Exception(result); }
+            holders = new ProcessInfo[holdersNeeded];
+            holderCount = holdersNeeded;
+        }
+        throw new InvalidOperationException("the list of holders kept growing");
+    }
+
+    static ProcessInfo[] CopyFirst(ProcessInfo[] holders, uint count)
+    {
+        ProcessInfo[] firstHolders = new ProcessInfo[count];
+        Array.Copy(holders, firstHolders, (int)count);
+        return firstHolders;
+    }
+
+    static string[] DescribeHolders(ProcessInfo[] holders)
+    {
+        List<string> descriptions = new List<string>();
+        foreach (ProcessInfo holder in holders)
+        {
+            int kind = holder.ApplicationType;
+            string kindName = (kind >= 0 && kind < ApplicationKindNames.Length) ? ApplicationKindNames[kind] : "critical";
+            string service = string.IsNullOrEmpty(holder.ServiceShortName) ? "" : ", service " + holder.ServiceShortName;
+            descriptions.Add(string.Format("{0} [{1}] (process {2}, {3}{4})",
+                holder.AppName, ExecutableNameOf(holder.Process.ProcessId), holder.Process.ProcessId, kindName, service));
+        }
+        return descriptions.ToArray();
+    }
+
+    static string ExecutableNameOf(int processId)
+    {
+        try { return Process.GetProcessById(processId).ProcessName; }
+        catch (ArgumentException) { return "exited"; }
+        catch (InvalidOperationException) { return "exited"; }
+        catch (System.ComponentModel.Win32Exception) { return "not readable"; }
+    }
+}
+'@
+
+# A failure to build or ask this only loses the wait below; the uninstall
+# checks still run and still fail on a file left in use.
+$script:restartManagerQueryReady = $false
+try {
+    Add-Type -TypeDefinition $script:restartManagerQuerySource -ErrorAction Stop
+    $script:restartManagerQueryReady = $true
+} catch {
+    Write-Host "      (cannot ask Restart Manager who holds the product's files: $($_.Exception.Message))" -ForegroundColor Yellow
+}
+
+# The files an uninstall removes, or an upgrade replaces: the install
+# folder's, and the all-users Start Menu folder's and Desktop shortcut.
+function Get-ProductFilePaths {
+    $shortcutFolder = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Drobo Dashboard REBORN'
+    $desktopShortcut = Join-Path $env:PUBLIC 'Desktop\Drobo Dashboard REBORN.lnk'
+    $paths = @(Get-ChildItem -LiteralPath $InstallRoot, $shortcutFolder -Recurse -File -Force -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.FullName })
+    if (Test-Path -LiteralPath $desktopShortcut) { $paths += $desktopShortcut }
+    $paths
+}
+
+function Get-ProductFileHolders {
+    if (-not $script:restartManagerQueryReady) { return @() }
+    $productFiles = [string[]]@(Get-ProductFilePaths)
+    if ($productFiles.Count -eq 0) { return @() }
+    try {
+        return @([RestartManagerQuery]::ListHolders($productFiles))
+    } catch {
+        Write-Host "      (Restart Manager could not say who holds the product's files: $($_.Exception.Message))" -ForegroundColor Yellow
+        return @()
+    }
+}
+
+# Waits, at most a minute, until no process holds a file msiexec is about
+# to remove or replace, and names each holder it waited for. A holder is
+# not always this test's: on a GitHub runner a process of the runner's own
+# can read a program for a moment after it starts. Waiting is what a
+# person does at the "files in use" prompt; a holder still there after a
+# minute is left for msiexec, whose 3010 then fails the check.
+function Wait-ProductFilesReleased {
+    $holders = @(Get-ProductFileHolders)
+    if ($holders.Count -eq 0) { return }
+    Write-Host "      waiting for these to let go of the product's files:" -ForegroundColor Yellow
+    $holders | ForEach-Object { Write-Host "        $_" }
+    $waitStarted = Get-Date
+    while (((Get-Date) - $waitStarted).TotalSeconds -lt 60) {
+        Start-Sleep -Milliseconds 500
+        $holders = @(Get-ProductFileHolders)
+        if ($holders.Count -eq 0) {
+            Write-Host ("      let go of after {0:N1} s" -f ((Get-Date) - $waitStarted).TotalSeconds)
+            return
+        }
+    }
+    Write-Host "      still held after 60 s, by:" -ForegroundColor Yellow
+    $holders | ForEach-Object { Write-Host "        $_" }
 }
 
 # Both helpers below return a list, but PowerShell unrolls a function's
