@@ -139,21 +139,26 @@ $script:msiRestartExitCodes = @(3010, 1641)
 # hand could have had their PC restart under them.
 #
 # MSIRESTARTMANAGERCONTROL=Disable stops a quiet msiexec from closing
-# programs itself. Microsoft's Restart Manager documentation says a quiet
-# installation "always shut[s] down applications and services" holding a
-# file it must remove, and that Restart Manager "sends a CTRL_C_EVENT
-# notification to console applications". Windows delivers a Ctrl+C to
-# every process attached to that console, not only the one holding the
-# file. On a GitHub runner the console belongs to the runner itself, so
-# one console program holding a product file for a second as msiexec /x
-# began would end the runner, the test and everything else on it. That is
-# the explanation that fits the CI runs that ran out the job's time limit
-# and left no log (2026-11-08 onwards): the five traced second by second,
-# on 2026-12-11, all went silent within about two seconds of an uninstall
-# starting. It is not yet proven. Now nothing is shut down: the test
-# waits for the files to be let go of first (Wait-ProductFilesReleased),
-# and a file still in use makes msiexec exit 3010, failing its check and
-# naming the holder, instead of the machine going quiet.
+# programs itself. Microsoft's Windows Installer documentation says a
+# silent installation "always shut[s] down applications and services"
+# holding a file it must change, and its Restart Manager documentation
+# that Restart Manager "sends a CTRL_C_EVENT notification to console
+# applications". Windows delivers a Ctrl+C to every process attached to
+# that console, not only the one holding the file. On a GitHub runner
+# that console is presumably the runner's own (not checked), so one
+# console program holding a product file for a second as msiexec /x
+# began would end the runner, the test and everything else on it. That
+# is the explanation that fits the CI runs that ran out the job's time
+# limit and left no log (2026-11-08 onwards): of the five traced second
+# by second on 2026-12-11, four went silent within about two seconds of
+# an uninstall starting and the fifth a second or so before one. In the
+# runs since this change, Restart Manager has named such a holder at an
+# uninstall: the runner's own provjobd, of the console kind. That the
+# Ctrl+C ended the earlier runs is inferred, not seen. Now nothing is
+# shut down: the test waits for the files to be let go of first
+# (Wait-ProductFilesReleased), and a file still in use makes msiexec exit
+# 3010, failing its check and naming the holder, instead of the machine
+# going quiet.
 #
 # No -Wait either: in Windows PowerShell 5.1 it waits for every process
 # msiexec's tree starts and has no limit. Ten minutes is far past any
@@ -357,7 +362,11 @@ function Get-ProductFilePaths {
     $paths
 }
 
+# A failed question also returns no holders, so it sets
+# $script:holderQueryFailed: the wait below must not read "could not ask"
+# as "let go of".
 function Get-ProductFileHolders {
+    $script:holderQueryFailed = $false
     if (-not $script:restartManagerQueryReady) { return @() }
     $productFiles = [string[]]@(Get-ProductFilePaths)
     if ($productFiles.Count -eq 0) { return @() }
@@ -365,6 +374,7 @@ function Get-ProductFileHolders {
         return @([RestartManagerQuery]::ListHolders($productFiles))
     } catch {
         Write-Host "      (Restart Manager could not say who holds the product's files: $($_.Exception.Message))" -ForegroundColor Yellow
+        $script:holderQueryFailed = $true
         return @()
     }
 }
@@ -384,6 +394,10 @@ function Wait-ProductFilesReleased {
     while (((Get-Date) - $waitStarted).TotalSeconds -lt 60) {
         Start-Sleep -Milliseconds 500
         $holders = @(Get-ProductFileHolders)
+        if ($script:holderQueryFailed) {
+            Write-Host "      stopped waiting: Restart Manager could not be asked again" -ForegroundColor Yellow
+            return
+        }
         if ($holders.Count -eq 0) {
             Write-Host ("      let go of after {0:N1} s" -f ((Get-Date) - $waitStarted).TotalSeconds)
             return

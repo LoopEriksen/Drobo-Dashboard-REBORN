@@ -242,31 +242,39 @@ released. Every push to this repository carries this file.
 - **The installer test no longer lets msiexec close programs itself,
   the likeliest cause of the CI runs that hung.** The sampler's first
   six runs, on 2026-12-11, went one passed and five hung, and its
-  once-a-second record placed every freeze at the uninstall
-  (`msiexec /x`), not the second launch: four of the five went silent
+  once-a-second record placed four of the five freezes at the uninstall
+  (`msiexec /x`) and none in the second launch: those four went silent
   within about two seconds of it starting, and the fifth a second or so
   before it, while checking the update shortcut. The section statuses
-  had lagged a step behind the test, so the reading in the entry below
-  was wrong. Memory never ran short. A quiet msiexec that must remove a
-  file another program holds shuts that program down through Windows
-  Restart Manager, which, by Microsoft's documentation, sends a console
-  program a Ctrl+C. Windows delivers a Ctrl+C to every process attached
-  to that console, and on a GitHub runner the runner's own processes
-  share one, so this would end the runner, the test and the sampler
-  together, as every hung run showed. Every msiexec call in
-  `windows/test-installer.ps1` now passes
-  `MSIRESTARTMANAGERCONTROL=Disable`, so msiexec closes nothing. Before
-  each one the test asks Restart Manager which processes hold the
-  product's files, names them, and waits up to a minute for them to let
-  go. A holder still there makes msiexec exit 3010, which fails its
-  check with the holder named. Which process held a file, and why the
-  companion listener's commit made that more likely, is not yet known.
-  In four of the five hung runs the busiest process sampled just before
-  was one of the runner's own (`provjobd`), which never showed up in the
-  passing run. Tried only on Linux: the C# compiles at language version
-  5, as Windows PowerShell 5.1 needs, and the wait ran under PowerShell 7
-  with a stand-in. The installer job on this push is its first run on
-  Windows. (2026-12-11)
+  had lagged a section or two behind the test, so the reading in the
+  entry below was wrong. Memory never ran short. A quiet msiexec that
+  must remove a file another program holds shuts that program down
+  through Windows Restart Manager, which, by Microsoft's documentation,
+  sends a console program a Ctrl+C. Windows delivers a Ctrl+C to every
+  process attached to that console, and on a GitHub runner the
+  runner's own processes presumably share one (not checked), so this
+  would end the runner, the test and the sampler together, as every
+  hung run showed. Every msiexec call in `windows/test-installer.ps1`
+  now passes `MSIRESTARTMANAGERCONTROL=Disable`, so msiexec closes
+  nothing. Before each one the test asks Restart Manager which
+  processes hold the product's files, names them, and waits up to a
+  minute for them to let go. A holder still there makes msiexec exit
+  3010, which fails its check with the holder named, and a question
+  Restart Manager cannot answer mid-wait ends the wait saying so,
+  rather than that the holder let go. Its first six runs on Windows,
+  the same day, all passed with 85 checks each, against five of six
+  hung on the commit before. In one of them, at the first uninstall,
+  Restart Manager named the holder: `provjobd`, a process of the GitHub
+  runner's own, which it counts as a console program, the kind a quiet
+  msiexec sends a Ctrl+C. The test waited 3.4 seconds for it to let go,
+  and the uninstall then exited 0. The same process was the busiest in
+  at least one of the sampler's last three samples before the silence
+  in four of the five hung runs, and never showed up in the passing
+  one. That such a Ctrl+C is what ended those runs is inferred, not
+  seen: a run that hangs leaves no word, and the fix stops it from
+  happening. Which of the product's files `provjobd` held, and why the
+  companion listener's commit made that more likely, are not known.
+  (2026-12-11)
 - **A hung installer run leaves its trail on the commit.** The first
   four runs of the watched lifecycle step, on 2026-12-10, went two
   passed and two hung exactly as before: the step's 12-minute stop never
@@ -292,14 +300,15 @@ released. Every push to this repository carries this file.
   before the companion listener's commit, side by side on the same runner
   image, went five passed and one hung, against four of six hung on
   the working branch: the change makes a freeze that was already there
-  far more likely, and whatever stops the run stops everything the job
-  started, the runner included. The step now also runs a sampler beside
-  the test, its own process, which about every second sets a status of
-  its own with the free memory, the process that used the most CPU
-  since the last sample, the largest process and the test log's last
-  line, so the next freeze shows which step it happened in and whether
-  memory ran out. Not yet run on Windows; tried on Linux under
-  PowerShell 7 against a stand-in for GitHub. (2026-12-11)
+  far more likely, and whatever stops the run stops the runner too,
+  and everything the job started with it. The step now also runs a
+  sampler beside the test, its own process, which about every second
+  sets a status of its own with the free memory, the process that used
+  the most CPU since the last sample, the largest process and the test
+  log's last line, so the next freeze shows which step it happened in
+  and whether memory ran out. Not yet run on Windows when written;
+  tried on Linux under PowerShell 7 against a stand-in for GitHub.
+  (2026-12-11)
 - **The installer lifecycle test can no longer restart the machine it
   runs on, and a stuck one is stopped with a trail.** Every msiexec call
   in `windows/test-installer.ps1` is quiet, and a quiet Windows Installer

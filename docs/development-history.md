@@ -2042,24 +2042,27 @@ the freeze. Every hung run had got through the second launch and
 stopped the app and the agent. Four went silent within about two
 seconds of `msiexec /x` starting, one of them just after it returned;
 the fifth went silent a second or so earlier, while checking the
-update shortcut. The trail of the day before had misled. The step
+update shortcut. The status trail of that morning had misled. The step
 posts "reached …" only when it reads the next heading, a second or
-more behind the test, so that trail ended one section early, and the
-three readers had been sent to the wrong seconds; they were stopped.
-Nothing ran out: free memory stayed between 12.5 and 13 GB, and no
-process grew. In four of the five hung runs, though, the busiest
-process sampled before the silence was one of the runner's own,
-`provjobd`, using more than a CPU-second each second; it never appeared
-in the passing run's samples. That pointed at Windows Installer rather
-than the machine. Microsoft's Restart Manager documentation says a
-quiet installation "always shut[s] down applications and services"
-that hold files it must change. It also says Restart Manager "sends a
-CTRL_C_EVENT notification to console applications". A Ctrl+C reaches
+more behind the test, so that trail ended a section or two early (the
+update-shortcut check, under a second long, lies between the second
+launch and the uninstall), and the three readers had been sent to the
+wrong seconds; they were stopped. Nothing ran out: free memory stayed
+between 12,500 and 13,000 MB, and the largest process did not grow.
+In four of the five hung runs, though, the busiest process in at least
+one of the last three samples before the silence was one of the
+runner's own, `provjobd`, at 0.8 to 1.4 CPU-seconds in a sample a
+second or two long; it never appeared in the passing run's samples.
+That pointed at Windows Installer rather than the machine. Microsoft's
+Windows Installer documentation says a silent installation "always
+shut[s] down applications and services" that hold files it must
+change. Its Restart Manager documentation says Restart Manager "sends
+a CTRL_C_EVENT notification to console applications". A Ctrl+C reaches
 every process attached to that console. On a GitHub runner, the
-runner's own processes share one. So a console program holding a
-product file as msiexec /x began would end the runner, the test and
-the sampler together, with nothing left to report it, which is what
-every hung run showed. The test now forbids that
+runner's own processes are taken to share one; that was not checked.
+So a console program holding a product file as msiexec /x began would
+end the runner, the test and the sampler together, with nothing left
+to report it, which is what every hung run showed. The test now forbids that
 (`MSIRESTARTMANAGERCONTROL=Disable`). Before each msiexec it asks
 Restart Manager itself which processes hold the product's files, names
 them, and waits up to a minute for them to let go. A holder still there
@@ -2069,6 +2072,28 @@ version 5, which Windows PowerShell 5.1 needs, and the wait was run
 under PowerShell 7 with a stand-in. Which process held the file, and
 why the companion listener's commit made that more likely, were still
 unknown.
+
+**The holder, 2026-12-11.** The fix's push and five runs started by
+hand all passed, 85 checks each, where five of six had hung on the
+commit before. In the push's own run, at the first uninstall, Restart
+Manager named what held a product file: `provjobd`, one of the GitHub
+runner's own processes, which it classed as a console program, the
+kind a quiet msiexec would have sent a Ctrl+C. The test waited 3.4
+seconds for it to let go, and the uninstall exited 0. It was the
+busiest process in at least one of the sampler's last three samples
+before four of the five silences, and it never showed up in the
+passing run. `main` moved to the fix. Review the same day caught
+the records overstating the evidence (a headline that called the cause
+settled, a busiest-process claim wider than the samples, a quote put
+to the wrong Microsoft document) and one path in the wait: a question
+Restart Manager could not answer mid-wait would have been logged as
+the holder letting go. Both were corrected before `main` moved again.
+Two things stay open. That the Ctrl+C is what ended the hung runs is
+inferred, not seen: a run that hangs leaves no word, and the fix stops
+it from happening. And nothing here says which file the runner's
+process held, or why the companion listener's commit made it more
+likely. That last question matters less now that the test no longer
+depends on its answer.
 
 ## The principles that emerged
 
