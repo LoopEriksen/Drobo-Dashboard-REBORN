@@ -2095,6 +2095,22 @@ process held, or why the companion listener's commit made it more
 likely. That last question matters less now that the test no longer
 depends on its answer.
 
+## Working in tandem with the photo project (2026-12-17)
+
+The maintainer asked the two projects to coordinate their development.
+The photo project's session had not read this repository since before
+the status token existed, so the first message gave it the companion
+page at a fixed commit (`90ba9db`), what a photo server must know that
+the page's tables alone do not make obvious (the status listener is off
+until switched on, both ports refuse a relayed request, every answer but
+a 200 means unknown), the maintainer's wishes for the app as this
+session had heard them, and a way of working. The companion page stays
+the single source. A change to anything on it is announced to the photo
+project with its commit. Its requests come back as messages, answered as
+already offered, buildable with the maintainer's approval, or not allowed.
+Neither session touches the other's repository, and nothing of the photo
+project's design comes into this one.
+
 ## The principles that emerged
 
 None of these were written down first. Each was learned.
