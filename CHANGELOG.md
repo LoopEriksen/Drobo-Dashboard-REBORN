@@ -658,6 +658,14 @@ released. Every push to this repository carries this file.
   to 351. (2026-11-06)
 
 ### Changed
+- **The photo project is now called Drobo Pix REBORN.** The maintainer's
+  separate photo project, the first companion service, was called Drobo
+  Pic REBORN until 2026-12-18. The companion page, the README, the
+  roadmap, the capabilities list, the testers' tasks, the iPhone app's
+  old plan and the status-token code's own comments now use the new
+  name. Entries written before the rename, here and in the development
+  history, keep the name they were written with. Nothing a companion
+  relies on changed: no route, header, key or setting. (2026-12-18)
 - **A status token reads each alert as a fixed sentence.** An alert's
   message is written for the owner and can carry identity: a drive's
   names its model, and the `unreachable` one ends with the driver's own

@@ -185,7 +185,7 @@ this: it has no lights to watch.
 
 ## 6. The iOS app -- moved to a separate project
 
-Moved on 2026-12-06 to Drobo Pic REBORN, the maintainer's separate photo
+Moved on 2026-12-06 to Drobo Pix REBORN, the maintainer's separate photo
 project, kept private. Nothing here for a tester to run. The agent's own
 photo-upload API is still built and tested.
 

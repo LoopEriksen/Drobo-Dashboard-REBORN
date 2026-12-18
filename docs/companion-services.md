@@ -21,12 +21,13 @@ reading, and nothing else: with it a companion can neither reach the Drobo
 nor change anything, not the Drobo, the agent's settings, the photo
 library, a paired phone or the tokens themselves.
 
-The first companion is the photo server of **Drobo Pic REBORN, the
-maintainer's separate photo project, kept private** (2026-12-06). Its
-photo server keeps photos on the Drobo as an ordinary share, and asks the
-agent for two things it cannot learn from that share: the real free space
-(Drobo volumes are thin provisioned, so the free space a share reports is
-not real) and whether the pack is rebuilding.
+The first companion is the photo server of **Drobo Pix REBORN, the
+maintainer's separate photo project, kept private** (2026-12-06; named
+Drobo Pic REBORN until 2026-12-18). Its photo server keeps photos on the
+Drobo as an ordinary share, and asks the agent for two things it cannot
+learn from that share: the real free space (Drobo volumes are thin
+provisioned, so the free space a share reports is not real) and whether
+the pack is rebuilding.
 
 A companion never gets the admin token, the `X-Agent-Token` the Windows app
 and the browser dashboard use. That token opens everything, deleting a

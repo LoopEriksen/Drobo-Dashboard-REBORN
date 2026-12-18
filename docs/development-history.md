@@ -2111,6 +2111,13 @@ already offered, buildable with the maintainer's approval, or not allowed.
 Neither session touches the other's repository, and nothing of the photo
 project's design comes into this one.
 
+**12-18.** The maintainer settled the photo project's name as Drobo Pix
+REBORN; it had been Drobo Pic REBORN since 12-06. The current text took
+the new name, with the change announced to the photo project's session
+as the companion page's first change since the two began working
+together. The dated entries above, and the changelog's older ones, keep
+the name they were written with.
+
 ## The principles that emerged
 
 None of these were written down first. Each was learned.
