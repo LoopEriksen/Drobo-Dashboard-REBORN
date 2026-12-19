@@ -26,6 +26,7 @@ socket. Covers the things that make these methods worth pinning down:
 import contextlib
 import io
 import os
+import random
 import sys
 import threading
 import time
@@ -896,6 +897,73 @@ check("the simulator reports protection_reported true",
 check("-- with a figure above zero",
       simulated_capacity.protection_bytes > 0,
       simulated_capacity.protection_bytes)
+
+# Three faults added 2026-12-19, so the example answers for companion
+# services (tools/companion_examples.py) can show a rebuilding pack, a
+# full one and a Drobo that does not answer. Each is sticky until
+# reset(), as the bay and PSU faults are.
+print("\n== the simulator's relayout, fill level and silence ==")
+relayout_mock = drivers.MockDriver({})
+relayout_mock.start_relayout()
+relayout_count_while_started = (
+    relayout_mock.read_snapshot().pack_health.relayout_count)
+relayout_mock.reset()
+relayout_count_after_reset = (
+    relayout_mock.read_snapshot().pack_health.relayout_count)
+check("start_relayout makes relayout_count read 1, and reset() puts it "
+      "back to 0",
+      relayout_count_while_started == 1 and relayout_count_after_reset == 0,
+      (relayout_count_while_started, relayout_count_after_reset))
+
+filled_mock = drivers.MockDriver({})
+filled_mock.fill_pack(90)
+filled_capacity = filled_mock.read_snapshot().capacity
+filled_mock.reset()
+capacity_after_reset = filled_mock.read_snapshot().capacity
+check("fill_pack(90) fills the pack to 90% of its usable space in whole "
+      "bytes; reset() lets the creep take over again",
+      filled_capacity.used_bytes == filled_capacity.usable_bytes * 90 // 100
+      and round(filled_capacity.used_fraction, 4) == 0.9
+      and capacity_after_reset.used_bytes
+      < capacity_after_reset.usable_bytes * 0.6,
+      (filled_capacity.to_dict(), capacity_after_reset.to_dict()))
+
+refused_fill_levels = []
+for fill_level in (-1, 101, 90.5, "90", True):
+    try:
+        drivers.MockDriver({}).fill_pack(fill_level)
+    except ValueError:
+        refused_fill_levels.append(fill_level)
+check("fill_pack refuses a level that is not a whole number from 0 to 100",
+      refused_fill_levels == [-1, 101, 90.5, "90", True],
+      refused_fill_levels)
+
+silent_mock = drivers.MockDriver({})
+silent_mock.stop_answering()
+refused_reads = 0
+for _attempt in range(2):
+    try:
+        silent_mock.read_snapshot()
+    except OSError:
+        refused_reads += 1
+silent_mock.reset()
+answered_after_reset = silent_mock.read_snapshot()
+check("stop_answering makes every reading fail with OSError until reset()",
+      refused_reads == 2 and answered_after_reset.reachable,
+      (refused_reads, answered_after_reset.reachable))
+
+silent_mock.stop_answering()
+random_state_before = random.getstate()
+used_bytes_before = silent_mock._used_bytes
+try:
+    silent_mock.read_snapshot()
+except OSError:
+    pass
+check("-- and a refused reading draws no random number and does not grow "
+      "the pack",
+      random.getstate() == random_state_before
+      and silent_mock._used_bytes == used_bytes_before,
+      (silent_mock._used_bytes, used_bytes_before))
 
 # The "cannot reach" alert lists what discovery tried. Until 2026-11-02
 # it put mDNS ahead of the typed addresses, which discovery tries first.

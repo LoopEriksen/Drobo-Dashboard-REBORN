@@ -7,6 +7,37 @@ released. Every push to this repository carries this file.
 ## Unreleased
 
 ### Added
+- **The three companion answers say when their reading was taken.**
+  `GET /api/capacity`, `/api/health` and `/api/alerts` (and `?all=1`)
+  now end with `reading_taken_at`, when the agent took the reading the
+  answer comes from (Unix seconds on the agent's own clock), and
+  `reading_age_seconds`, how old it was when the agent answered (whole
+  seconds, worked out on the agent's clock). Both are `null` while the
+  Drobo is unreachable, because the zeros served then are not a reading;
+  the age is `null` too when the agent's clock was set back after the
+  reading; and before the first reading capacity and health still answer
+  `{}`, and the alerts `{"alerts": []}`, with neither key. The keys are
+  the same on the agent's own port and on the status listener, and for
+  every token. Until now none of the three said when, and the companion
+  page pointed at an alert's `last_seen`, which says nothing when no alert
+  stands. The Windows app and the browser dashboard read neither key.
+  (2026-12-19)
+- **Example answers for companion services.**
+  `docs/companion-services-examples.json`, beside the companion page,
+  holds what a status token reads from the three routes in ten states (no
+  reading yet, healthy, rebuilding, a drive warning, a failed drive,
+  filling up, nearly full, unreachable, unreachable while rebuilding, and
+  reachable again), from the simulated Drobo with made-up times, so a
+  companion can build a stand-in for the agent from data.
+  `py tools/companion_examples.py --write` makes it by reading both the
+  agent's own port and the status listener, and refuses if they differ;
+  `test_agent.py` runs the tool's check and fails when the file no
+  longer matches the agent's real answers or the page. The simulator has
+  three new faults for it, a relayout, a fill level and not answering at
+  all, each cleared by its reset. Tried only offline, against the
+  simulator: no real companion has read the examples or the new keys, and
+  no real Drobo has given them. `test_agent.py` 530 checks to 543,
+  `test_drivers.py` 147 to 152. (2026-12-19)
 - **A status-only listener for companion services, off by default.** A
   companion on another machine, or in a container, used to reach the
   agent only by binding the whole agent to the network, which put the

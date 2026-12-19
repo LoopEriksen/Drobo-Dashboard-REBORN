@@ -74,6 +74,12 @@ you keep on your own PC. They are never part of the repository (git ignores a
 | [`fw_params.py`](fw_params.py) | Searches the firmware for the names of command parameters | No | Kept for research |
 | [`dashboard_strings.py`](dashboard_strings.py) | Pulls protocol words out of the original Dashboard's program files | No | Kept for research |
 
+## Example answers for companion services (on this PC)
+
+| File | What it does | Talks to a real Drobo? | Still needed? |
+|---|---|---|---|
+| [`companion_examples.py`](companion_examples.py) | Builds `docs/companion-services-examples.json` (`--write`), what a companion's status token reads from the three status routes in each example state, from a simulated Drobo served on 127.0.0.1, read from the agent's own port and the status listener; or checks the file still matches (the default; `test_agent.py` runs it). Exit 0 matches or written, 1 differs, 2 could not run. `test_agent.py` runs it by name and `docs/companion-services.md` names it, so do not move or rename it | No: the simulator only, on this PC's loopback address | Yes |
+
 ## Offline tests
 
 No Drobo needed. They run from any folder, for example

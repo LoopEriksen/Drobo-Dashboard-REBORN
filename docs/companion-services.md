@@ -8,8 +8,10 @@ internet while it does. A companion on another machine reads them from the
 nothing else, off until you switch it on. The agent refuses any request a
 proxy or tunnel relayed. On every push, the agent's tests check every key
 this page lists against the agent's real answers, every alert id and fixed
-sentence against the alert rules in its code, and the listener's settings,
-its state and the refused headers against the code that uses them.
+sentence against the alert rules in its code, the listener's settings, its
+state and the refused headers against the code that uses them, and the
+example answers published beside this page against the agent's real answers
+in each of their states.
 
 ## What a companion is
 
@@ -133,7 +135,8 @@ for) is refused by that server itself, before the agent sees it.
 A status token opens these three, and only as GETs. Each is answered from
 the agent's last reading, in memory, so a companion's request never opens a
 connection to the Drobo, sends nothing else onto the network, and changes
-nothing. The admin token opens them too.
+nothing. The admin token opens them too. Each answer also says when that
+reading was taken; see [When the reading was taken](#when-the-reading-was-taken).
 
 ### `GET /api/capacity`
 
@@ -144,9 +147,12 @@ nothing. The admin token opens them too.
 | `free_bytes` | Protected capacity still free | bytes |
 | `used_fraction` | `used_bytes / usable_bytes`, rounded to 4 places; `0.0` when `usable_bytes` is 0 | fraction 0-1 |
 | `raw_bytes` | The drives' raw sizes added up: more than can be stored, because of protection | bytes |
+| `reading_taken_at` | When the agent took the reading these numbers come from: its latest poll of the Drobo. `null` while the Drobo is unreachable, when the numbers are zeros and not a reading | Unix seconds (may have a fraction) or null |
+| `reading_age_seconds` | How old that reading was when the agent answered, worked out on the agent's own clock. `null` when `reading_taken_at` is, or when the agent's clock was set back after the reading | whole seconds (integer) or null |
 
-Before the agent's first reading this answers `{}`. While the Drobo is
-unreachable every number is `0` (see [Reading it safely](#reading-it-safely)).
+Before the agent's first reading this answers `{}`, with no reading-time
+keys. While the Drobo is unreachable every number is `0` and
+`reading_taken_at` is `null` (see [Reading it safely](#reading-it-safely)).
 `protection_bytes` and `protection_reported` are in the answer too, but a
 real 5N reports no protection figure (`protection_reported` is `false` and
 `protection_bytes` is `0`), so do not build on them.
@@ -159,11 +165,13 @@ real 5N reports no protection figure (`protection_reported` is `false` and
 | `double_degraded_count` | Above zero when two drives were degraded at once; protection may be exhausted | count |
 | `yellow_threshold_fraction` | The Drobo's own "getting full" level, or `null` when it reports none (one real 5N reported 0.85) | fraction 0-1 or null |
 | `red_threshold_fraction` | The Drobo's own "nearly full" level, or `null` (one real 5N reported 0.95) | fraction 0-1 or null |
+| `reading_taken_at` | When the agent took the reading these counts and levels come from: its latest poll of the Drobo. `null` while the Drobo is unreachable, when the counts are zeros and not a reading | Unix seconds (may have a fraction) or null |
+| `reading_age_seconds` | How old that reading was when the agent answered, worked out on the agent's own clock. `null` when `reading_taken_at` is, or when the agent's clock was set back after the reading | whole seconds (integer) or null |
 
 The other keys in this answer (raw status codes, unprotected capacity) are
 not decoded, and a companion should not build on them. Before the first
 reading this answers `{}`; while the Drobo is unreachable the counts read
-`0` and the levels `null`.
+`0`, the levels `null`, and `reading_taken_at` `null`.
 
 A rebuild has not yet been observed through these fields on real hardware.
 The counts are read from the Drobo's own status message and are unambiguous
@@ -181,6 +189,12 @@ as counts, but the only values a real 5N has reported so far are zeros.
 | `alerts[].first_seen` | When it was first raised | Unix seconds (may have a fraction) |
 | `alerts[].last_seen` | The last reading that still saw it | Unix seconds (may have a fraction) |
 | `alerts[].cleared_at` | When it cleared, or `null` while it stands | Unix seconds (may have a fraction) or null |
+| `reading_taken_at` | When the agent took the reading these alerts were last checked against. `null` while the Drobo is unreachable: an `unreachable` alert then stands, and the others are as the last reading that reached it left them (their `last_seen` says when) | Unix seconds (may have a fraction) or null |
+| `reading_age_seconds` | How old that reading was when the agent answered, worked out on the agent's own clock. `null` when `reading_taken_at` is, or when the agent's clock was set back after the reading | whole seconds (integer) or null |
+
+Before the agent's first reading this answers `{"alerts": []}` with no
+reading-time keys, so an empty list without `reading_taken_at` is no
+reading, not health.
 
 A status token never reads the owner's own text. That text, the one the
 agent sends to the owner's phone, can name a drive's model, and the
@@ -258,6 +272,75 @@ healthy pack has been seen to report: `disk_pack_status`, `dnas_status`,
 | `double-degraded` | critical | `double_degraded_count` is above zero |
 | `pack-status-<field>` | warning | A raw pack status code differs from the one value a healthy pack has been seen to report; what it means is not known |
 
+### When the reading was taken
+
+Each of the three answers ends with two keys that say how current it is:
+`reading_taken_at`, when the agent took the reading the answer comes from
+(its latest poll of the Drobo, in Unix seconds on the agent's own clock),
+and `reading_age_seconds`, how old that reading was when the agent
+answered, in whole seconds, rounded down. They are the same on the agent's
+own port and on the status listener, and for every token. Two requests
+answered from the same poll differ only in the age. Decide staleness by
+`reading_age_seconds`, which the agent works out on its own clock, never by
+comparing `reading_taken_at` with the companion's own clock: the two
+machines' clocks need not agree.
+
+| When | `reading_taken_at` | `reading_age_seconds` |
+|---|---|---|
+| Before the agent's first reading (just after it starts, or after it was pointed at another Drobo) | absent: capacity and health answer `{}`, alerts `{"alerts": []}` | absent |
+| The latest poll read the Drobo | that poll's time | its age now |
+| The latest poll could not reach the Drobo | `null`: the numbers are then zeros, not a reading | `null` |
+| The agent's clock was set back after the latest poll | that poll's time | `null` until the next poll |
+
+When the Drobo answers again, the next poll's time comes back, and the
+`unreachable` alert clears at that same poll. An alert raised, seen or
+cleared by the latest poll carries a time at or a little after
+`reading_taken_at` (up to several seconds after it on a real 5N, whose
+chassis temperature and event log are asked for after its status is read),
+so compare an alert's times with each other, never for equality with
+`reading_taken_at`. With the admin token, `taken_at` in
+`/api/status` is the same time while the Drobo answers; while it does not,
+`taken_at` there is the failed poll's time and `reading_taken_at` is
+`null`.
+
+### Example answers
+
+[`companion-services-examples.json`](companion-services-examples.json),
+beside this page, holds what a status token reads from the three routes
+and `/api/alerts?all=1` in each state below, as data a companion can build
+a stand-in for the agent from: `states[<state>]["answers"][<request>]` is
+the answer, and every answer is a 200. The values are the simulator's,
+never a real Drobo's, and the times are made up: the polls are at
+`first_poll_at` and then every `seconds_between_polls`, and each request is
+made `asked_seconds_after_last_poll` after the last one (see the file's
+`made_up_times`). The examples give each poll one time, so an alert's times
+there can equal `reading_taken_at`; from the agent they can be a little
+later (see above). Each message is its key's fixed sentence. On every push
+the agent's tests read the agent's real answers in each state, on its own
+port and on the status listener, and compare them with the file. To
+regenerate it, run `py tools/companion_examples.py --write` from the
+repository's top folder; `py tools/companion_examples.py` checks it.
+
+| State | What it shows |
+|---|---|
+| `no-reading-yet` | The agent has started and its first reading has not finished: capacity and health answer `{}`, there are no alerts, and no answer has a reading time. |
+| `healthy` | Four healthy drives and an empty bay, the pack about 57% full: no alerts. |
+| `rebuilding` | The pack is re-laying out its data after a drive change: `relayout_count` is 1 and the `relayout` alert stands. |
+| `drive-warning` | The drive in bay 3 reports a problem, which is how a real 5N shows a failing or failed disk. |
+| `drive-failed` | The drive in bay 3 has failed, as the simulator shows it (a real 5N shows `drive-warning-3` instead). The pack loses its space and is then 85% full, so `capacity-warning` stands too. |
+| `filling-up` | The pack is 90% full, past the warning level (0.85, since the simulator reports no levels of its own): `capacity-warning`. |
+| `nearly-full` | The pack is 97% full, past the critical level (0.95): `capacity-critical`. |
+| `unreachable` | The agent's last two polls could not reach the Drobo: capacity's numbers and health's counts are zeros and its levels null, with a null reading time, and the `unreachable` alert stands. |
+| `unreachable-while-rebuilding` | The Drobo stopped answering while the pack was rebuilding: health's `relayout_count` reads 0, which is not a reading, while the `relayout` alert raised before stays active. |
+| `reachable-again` | The Drobo answered again after one poll it missed: a fresh reading, no active alerts, and with `?all=1` the `unreachable` alert, cleared. |
+
+The simulator is not a 5N in every respect: its health answer leaves the
+raw status codes and the Drobo's own levels `null` where a real 5N reports
+them, it raises `drive-failed-<bay>` where a real 5N shows a failing disk as
+`drive-warning-<bay>`, and it reports a `protection_bytes` figure a real 5N
+does not. Build on the keys and rules on this page, not on a value only the
+simulator gives.
+
 ## What it does not open
 
 Every other route, each for a reason:
@@ -269,8 +352,9 @@ Every other route, each for a reason:
   as a fixed sentence instead; see `alerts[].message` above. Every value
   `/api/capacity` and `/api/health` answer is a number, `true`, `false` or
   `null`.) They say nothing about health
-  that the three routes do not: "reachable" is the absence of an active
-  `unreachable` alert, and a bad drive is a `drive-*` alert. A volume's
+  that the three routes do not: "reachable" is an active `unreachable`
+  alert being absent and a `reading_taken_at` that is present and not
+  `null`, and a bad drive is a `drive-*` alert. A volume's
   size is its thin-provisioned maximum, exactly the misleading figure a
   companion is trying to avoid.
 - **`/api/eventlog`, `/api/history`, `/api/battery`, `/api/performance`.**
@@ -303,19 +387,24 @@ conservative reading, in order:
 1. **No answer** (connection refused or closed, or nothing within about 5
    seconds), or a 401 or 403: the Drobo's health is **unknown**. Never read
    silence as healthy.
-2. `/api/capacity` without `usable_bytes`, or with `usable_bytes` of `0`:
+2. **No reading, or an old one**: `reading_taken_at` missing or `null`, or
+   `reading_age_seconds` `null` or above 120: **unknown**. The agent reads
+   the Drobo every `poll_seconds` (10 by default), so a reading two minutes
+   old means it has stopped reading the Drobo though it still answers; if
+   the owner set `poll_seconds` above 60, allow twice that.
+3. `/api/capacity` without `usable_bytes`, or with `usable_bytes` of `0`:
    no reading yet, so **unknown**.
-3. An active `unreachable` alert: **unknown**. The capacity and health
-   numbers are then zeros, not readings. Alerts raised before the Drobo went
-   quiet stay active while it is unreachable, so a standing `relayout` still
-   means rebuilding.
-4. `relayout_count` above zero, or an active `relayout`: **rebuilding**.
+4. An active `unreachable` alert: **unknown**. The capacity and health
+   numbers are then zeros, not readings, and `reading_taken_at` is then
+   `null`. Alerts raised before the Drobo went quiet stay active while it
+   is unreachable, so a standing `relayout` still means rebuilding.
+5. `relayout_count` above zero, or an active `relayout`: **rebuilding**.
    This is the moment to pause uploads.
-5. `double_degraded_count` above zero, or any active `drive-failed-*` or
+6. `double_degraded_count` above zero, or any active `drive-failed-*` or
    `drive-warning-*`: **protection at risk**. Pause too.
-6. An active `pack-status-*`: a code whose meaning is unknown. Worth
+7. An active `pack-status-*`: a code whose meaning is unknown. Worth
    showing the owner; whether to pause is the companion's call.
-7. Capacity: warn when `used_fraction` reaches `yellow_threshold_fraction`
+8. Capacity: warn when `used_fraction` reaches `yellow_threshold_fraction`
    (0.85 when it is `null`), and treat `red_threshold_fraction` (0.95 when
    `null`) as critical; or follow `capacity-warning` and
    `capacity-critical`, which use exactly those levels unless the agent's
@@ -324,8 +413,9 @@ conservative reading, in order:
 Asking once a minute is plenty. The agent reads the Drobo every
 `poll_seconds` (10 by default), and these routes answer from that reading,
 so asking more often costs the Drobo nothing but tells the companion
-nothing new. None of the three answers carries the reading's time; an
-alert's `last_seen` is the closest.
+nothing new. Each answer carries the reading's time and its age when the
+agent answered; decide by the age, which the agent works out on its own
+clock.
 
 ## Reachability
 
@@ -699,14 +789,19 @@ from home reaches this PC.
 These never change: the header names, the three routes, every key and
 alert id listed on this page, the listener's settings
 (`status_listener.*`), the `status_listener` keys `GET /api/status-tokens`
-answers, `"reason": "relayed_request"`, and the headers refused. New keys
-may be added to these answers, so ignore keys you do not know. The fixed
-sentences may be reworded, but only together with this page. On every push
-the agent's tests check every key listed here against its real answers,
-every alert id and fixed sentence against the alert rules in its code, and
-the listener's settings, its state and the refused headers against the
-code, so a change that broke this page would fail them.
+answers, `"reason": "relayed_request"`, the headers refused, and the example
+file's name, its keys (`about`, `made_up_times` and the three in it,
+`states`, each state's `description` and `answers`, and the four requests
+that key the answers) and its state names. New keys may be added to these
+answers, so ignore keys you do not know, and new states may be added to the
+examples, whose values follow the agent. The fixed sentences may be
+reworded, but only together with this page. On every push the agent's tests
+check every key listed here against its real answers, every alert id and
+fixed sentence against the alert rules in its code, the listener's
+settings, its state and the refused headers against the code, and the
+example answers against its real answers in each state, on both ports, so a
+change that broke this page would fail them.
 
-Nothing has yet been tried with a real companion: this page, the routes and
-the status listener are checked by the agent's own tests, against the
-simulated Drobo and on this PC's own loopback addresses.
+Nothing has yet been tried with a real companion: this page, the routes,
+the example answers and the status listener are checked by the agent's own
+tests, against the simulated Drobo and on this PC's own loopback addresses.

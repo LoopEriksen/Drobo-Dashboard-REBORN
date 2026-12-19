@@ -38,12 +38,14 @@ switches it on.
     GET  /api/device            identity and firmware only
     GET  /api/drives            per-bay detail
     GET  /api/volumes           the volumes the pack is split into
-    GET  /api/capacity          (status) capacity numbers only
+    GET  /api/capacity          (status) capacity numbers, and when
+                                 they were read
     GET  /api/battery           cache-battery health
     GET  /api/health            (status) pack/device-level health
                                  values (health telemetry) -- error
                                  counts, relayout/double-degraded, raw
-                                 status codes
+                                 status codes -- and when they were
+                                 read
     GET  /api/droboconfig[?section=]  the Drobo's own settings, read on
                                  demand rather than on every poll:
                                  network (the default), shares, admin or
@@ -107,7 +109,8 @@ switches it on.
     GET  /api/performance       throughput stats (read/write bytes per
                                  second)
     GET  /api/alerts[?all=1]    (status) active alerts (or the full
-                                 history)
+                                 history), and when the Drobo was last
+                                 read
     GET  /api/history[?limit=N]  trimmed series for graphing
     GET  /api/events            server-sent events: live snapshots and
                                  alerts
@@ -1348,16 +1351,14 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
             {"drives": self.monitor.snapshot_dict().get("drives", [])})
 
     def _serve_capacity(self) -> None:
-        return self._send_json(
-            self.monitor.snapshot_dict().get("capacity", {}))
+        return self._send_json(self.monitor.capacity_answer())
 
     def _serve_battery(self) -> None:
         return self._send_json(
             self.monitor.snapshot_dict().get("battery", {}))
 
     def _serve_health(self) -> None:
-        return self._send_json(
-            self.monitor.snapshot_dict().get("pack_health", {}))
+        return self._send_json(self.monitor.health_answer())
 
     def _serve_event_log(self) -> None:
         return self._send_json(
@@ -1373,14 +1374,15 @@ class _ApiRequestHandler(BaseHTTPRequestHandler):
         let in by a status token gets each message as a fixed sentence
         (status_alerts.py): the owner's text can name serials, a
         Drobo's name, addresses and MAC addresses, and a companion has
-        no need of any of it.
+        no need of any of it. The reading-time keys beside the list are
+        the monitor's, the same for every token.
         """
         want_all = self._query_value("all", "0") not in ("0", "", "false")
-        alerts = (self.monitor.all_alerts() if want_all
-                  else self.monitor.active_alerts())
+        answer = self.monitor.alerts_answer(include_cleared=want_all)
         if self.answered_for_status_token:
-            alerts = status_alerts.with_fixed_sentences(alerts)
-        return self._send_json({"alerts": alerts})
+            answer["alerts"] = status_alerts.with_fixed_sentences(
+                answer["alerts"])
+        return self._send_json(answer)
 
     def _serve_history(self) -> None:
         """The last ?limit= poll results, trimmed for graphing."""

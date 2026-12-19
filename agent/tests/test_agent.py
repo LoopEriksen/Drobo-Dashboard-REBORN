@@ -1453,6 +1453,13 @@ def _without_last_seen_or_message(alerts):
              if field not in ("last_seen", "message")} for alert in alerts]
 
 
+def _without_reading_time(answer):
+    """A companion answer without reading_taken_at and
+    reading_age_seconds, which move with every poll and every second."""
+    return {key: value for key, value in answer.items()
+            if key not in ("reading_taken_at", "reading_age_seconds")}
+
+
 def _leaf_values(answer):
     """Every value in a JSON answer that is not itself a dict or a
     list."""
@@ -1934,10 +1941,13 @@ _companion_alerts = status_call("/api/alerts",
                                 companion_status_token)[1].get("alerts", [])
 _admin_alerts = call("/api/alerts")[1].get("alerts", [])
 check("-- and is answered as the admin token is, alerts' messages aside "
-      "(the simulated capacity creeps, so its keys are compared)",
+      "(the simulated capacity creeps, so its keys are compared) and "
+      "health with its reading time set aside",
       bool(_admin_capacity)
       and sorted(_companion_capacity) == sorted(_admin_capacity)
-      and _companion_health == _admin_health
+      and _without_reading_time(_companion_health)
+      == _without_reading_time(_admin_health)
+      and sorted(_companion_health) == sorted(_admin_health)
       and _without_last_seen_or_message(_companion_alerts)
       == _without_last_seen_or_message(_admin_alerts)
       and any(alert.get("key") == "drive-failed-3"
@@ -2385,8 +2395,8 @@ check("an agent built without a status-token file keeps its tokens in "
 # reading the three routes with every SDK function, every save and the
 # photo library's writes made into recorders.
 _ALLOWED_STATUS_REACH = {
-    "self.monitor", "self.monitor.snapshot_dict",
-    "self.monitor.active_alerts", "self.monitor.all_alerts",
+    "self.monitor", "self.monitor.capacity_answer",
+    "self.monitor.health_answer", "self.monitor.alerts_answer",
     "self._send_json", "self._query_value",
     "self.answered_for_status_token"}
 #: The api globals each status handler may use: the alerts' fixed
@@ -2430,6 +2440,273 @@ check("guard: a status token reaches nothing that writes -- its routes are "
       and len(_device_calls) == _device_calls_before_guard,
       (_status_handler_names, _status_handler_reach, _guarded_statuses,
        _device_calls[_device_calls_before_guard:]))
+
+
+print("\n== when a reading was taken, and the example answers ==")
+# Since 2026-12-19 each of the three companion answers says when the
+# reading it comes from was taken, and how old that reading was when the
+# agent answered. A monitor of its own, never started, so no poll
+# thread moves anything between a step and its check.
+_reading_monitor = Monitor(agent_config, _RecordingNotifier())
+_READING_TIME_KEYS = ("reading_taken_at", "reading_age_seconds")
+
+
+def _reading_answers(reading_monitor):
+    """The three companion answers, and the alerts with ?all=1, as the
+    monitor builds them for both ports."""
+    return {"capacity": reading_monitor.capacity_answer(),
+            "health": reading_monitor.health_answer(),
+            "alerts": reading_monitor.alerts_answer(include_cleared=False),
+            "alerts?all=1": reading_monitor.alerts_answer(
+                include_cleared=True)}
+
+
+def _is_whole_seconds(value, fewest_seconds, most_seconds):
+    """True when `value` is a whole number of seconds (an int, never a
+    bool) from `fewest_seconds` to `most_seconds`."""
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and fewest_seconds <= value <= most_seconds)
+
+
+def _has_reading_time(answer, taken_at, fewest_seconds, most_seconds):
+    """True when `answer` says its reading was taken at `taken_at` and
+    is a whole number of seconds old within the bounds given."""
+    return (answer.get("reading_taken_at") == taken_at
+            and _is_whole_seconds(answer.get("reading_age_seconds"),
+                                  fewest_seconds, most_seconds))
+
+
+_before_first_reading = _reading_answers(_reading_monitor)
+check("before the agent's first reading, capacity and health answer {} and "
+      "the alerts {\"alerts\": []}, active and with ?all=1: no "
+      "reading-time keys",
+      _before_first_reading
+      == {"capacity": {}, "health": {}, "alerts": {"alerts": []},
+          "alerts?all=1": {"alerts": []}},
+      _before_first_reading)
+
+_reading_monitor.poll_once()
+_first_reading_answers = _reading_answers(_reading_monitor)
+check("a reading: all three answers carry reading_taken_at, the reading's "
+      "own taken_at, and reading_age_seconds, a whole number of seconds",
+      all(_has_reading_time(answer, _reading_monitor.latest.taken_at, 0, 1)
+          for answer in _first_reading_answers.values()),
+      _first_reading_answers)
+
+_reading_monitor.latest.taken_at = time.time() - 125.4
+_old_reading_answers = _reading_answers(_reading_monitor)
+check("-- worked out when the agent answers: a reading taken 125.4 seconds "
+      "ago is 125 or 126 seconds old",
+      all(_has_reading_time(answer, _reading_monitor.latest.taken_at,
+                            125, 126)
+          for answer in _old_reading_answers.values()),
+      _old_reading_answers)
+
+_reading_monitor.latest.taken_at = time.time() + 30
+_clock_set_back_answers = _reading_answers(_reading_monitor)
+check("-- and null, not a guess, when the agent's clock was set back after "
+      "the reading",
+      all(answer.get("reading_taken_at") == _reading_monitor.latest.taken_at
+          and "reading_age_seconds" in answer
+          and answer["reading_age_seconds"] is None
+          for answer in _clock_set_back_answers.values()),
+      _clock_set_back_answers)
+
+_reading_monitor.driver.stop_answering()
+_reading_monitor.poll_once()
+_unreachable_answers = _reading_answers(_reading_monitor)
+check("a poll that cannot reach the Drobo: capacity's zeros, health's "
+      "counts and the alerts all say reading_taken_at null, and the "
+      "unreachable alert stands",
+      _unreachable_answers["capacity"].get("usable_bytes") == 0
+      and all(key in answer and answer[key] is None
+              for answer in _unreachable_answers.values()
+              for key in _READING_TIME_KEYS)
+      and any(alert.get("key") == "unreachable"
+              for alert in _unreachable_answers["alerts"]["alerts"]),
+      _unreachable_answers)
+
+_reading_monitor.driver.reset()
+_reading_monitor.poll_once()
+_answering_again_answers = _reading_answers(_reading_monitor)
+_cleared_unreachable = next(
+    (alert for alert in _answering_again_answers["alerts?all=1"]["alerts"]
+     if alert.get("key") == "unreachable"), {})
+check("-- and once it answers again, the reading time is the new "
+      "reading's, and the unreachable alert has cleared",
+      all(_has_reading_time(answer, _reading_monitor.latest.taken_at, 0, 1)
+          for answer in _answering_again_answers.values())
+      and not any(alert.get("key") == "unreachable"
+                  for alert in _answering_again_answers["alerts"]["alerts"])
+      and _cleared_unreachable.get("active") is False
+      and _cleared_unreachable.get("cleared_at") is not None,
+      _answering_again_answers)
+
+_status_token_reading_answers = {
+    path: status_call(path, companion_status_token)
+    for path in ("/api/capacity", "/api/health", "/api/alerts",
+                 "/api/alerts?all=1")}
+_answered_at = time.time()
+check("a status token reads a reading time on the agent's own port: in all "
+      "three answers and ?all=1, a time no later than now, and an age of a "
+      "few seconds",
+      all(status == 200
+          and isinstance(reply.get("reading_taken_at"), (int, float))
+          and not isinstance(reply.get("reading_taken_at"), bool)
+          and reply["reading_taken_at"] <= _answered_at
+          and _is_whole_seconds(reply.get("reading_age_seconds"), 0, 5)
+          for status, reply in _status_token_reading_answers.values()),
+      _status_token_reading_answers)
+
+_EXAMPLES_TOOL_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools",
+    "companion_examples.py")
+_EXAMPLES_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "docs",
+    "companion-services-examples.json")
+#: How long the examples tool may take: about ten seconds is usual.
+_EXAMPLES_TOOL_TIMEOUT_SECONDS = 180
+
+
+def _run_examples_check():
+    """
+    (exit code, output) of tools/companion_examples.py --check, or
+    (None, why) when it timed out. It runs as a process of its own
+    because build_http_server fills in the one handler class every
+    server in a process shares: building the tool's agents in this one
+    would swap this suite's monitor under every later check. It runs
+    once more on exit 2 only (the examples could not be built: the
+    clock stepped, or another program took a free port first), never on
+    1, which is a real difference. Its output is read as UTF-8 whatever
+    the console's code page, as on CI's Windows runner.
+    """
+    for _attempt in range(2):
+        try:
+            completed = subprocess.run(
+                [sys.executable, _EXAMPLES_TOOL_PATH, "--check"],
+                capture_output=True, encoding="utf-8", errors="replace",
+                env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                timeout=_EXAMPLES_TOOL_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return None, (f"timed out after "
+                          f"{_EXAMPLES_TOOL_TIMEOUT_SECONDS} seconds")
+        if completed.returncode != 2:
+            break
+    return completed.returncode, completed.stdout + completed.stderr
+
+
+def _read_examples():
+    """The published example answers, or {} when the file cannot be
+    read as a JSON object, so a missing or broken file fails the checks
+    below instead of ending the suite."""
+    try:
+        with open(_EXAMPLES_PATH, encoding="utf-8") as examples_file:
+            examples = json.load(examples_file)
+    except (OSError, ValueError):
+        return {}
+    return examples if isinstance(examples, dict) else {}
+
+
+def _dict_or_empty(value):
+    """`value` when it is a JSON object, otherwise {}."""
+    return value if isinstance(value, dict) else {}
+
+
+def _example_answers_for(example_states, request_paths):
+    """Every example state's answer to any of `request_paths`."""
+    return [answer for state in example_states.values()
+            for request_path, answer in _dict_or_empty(
+                _dict_or_empty(state).get("answers")).items()
+            if request_path in request_paths]
+
+
+def _made_up_times(examples):
+    """Every time the examples may carry: the made-up time of each of
+    the first ten polls, from the file's own made_up_times."""
+    made_up = _dict_or_empty(examples.get("made_up_times"))
+    first_poll_at = made_up.get("first_poll_at")
+    seconds_between_polls = made_up.get("seconds_between_polls")
+    if not all(isinstance(value, (int, float))
+               for value in (first_poll_at, seconds_between_polls)):
+        return set()
+    return {first_poll_at + seconds_between_polls * poll_index
+            for poll_index in range(10)}
+
+
+_examples_exit_code, _examples_output = _run_examples_check()
+check("the published example answers are the agent's real answers in every "
+      "state, on its own port and on the status listener, times aside "
+      "(tools/companion_examples.py --check)",
+      _examples_exit_code == 0,
+      f"exit {_examples_exit_code}: "
+      + " / ".join(_examples_output.strip().splitlines()))
+
+_examples = _read_examples()
+_example_states = _dict_or_empty(_examples.get("states"))
+_published_descriptions = {
+    state_name: _dict_or_empty(state).get("description")
+    for state_name, state in _example_states.items()}
+# Key names may be written as code on the page, as the fixed sentences
+# are; the file has none.
+_documented_descriptions = {
+    state_name: description.replace("`", "")
+    for state_name, description in re.findall(
+        r"^\| `([^`]+)` \| (.+?) \|$",
+        documented_sections(_companion_doc).get("### Example answers", ""),
+        flags=re.M)}
+check("-- docs/companion-services.md lists exactly the example states, each "
+      "described word for word",
+      bool(_published_descriptions)
+      and _documented_descriptions == _published_descriptions,
+      sorted(set(_documented_descriptions.items())
+             ^ set(_published_descriptions.items()), key=str))
+
+_keys_in_no_example = {
+    path: [key for key in keys
+           if not any(documented_key_present(key, answer)
+                      for answer in _example_answers_for(
+                          _example_states, {path, path + "?all=1"}))]
+    for path, keys in _documented_routes.items()}
+check("-- every key the page lists for a route appears in that route's "
+      "example answers",
+      bool(_example_states) and all(_documented_routes.values())
+      and not any(_keys_in_no_example.values()),
+      _keys_in_no_example)
+
+_example_capacity_and_health = [
+    answer for answer in _example_answers_for(
+        _example_states, {"/api/capacity", "/api/health"}) if answer]
+_example_alert_answers = [
+    _dict_or_empty(answer) for answer in _example_answers_for(
+        _example_states, {"/api/alerts", "/api/alerts?all=1"})]
+_example_alerts = [alert for answer in _example_alert_answers
+                   for alert in answer.get("alerts", [])]
+_example_answers = (_example_capacity_and_health + _example_alert_answers)
+_example_times = (
+    [answer["reading_taken_at"] for answer in _example_answers
+     if "reading_taken_at" in answer]
+    + [alert.get(time_key) for alert in _example_alerts
+       for time_key in ("first_seen", "last_seen", "cleared_at")])
+_example_ages = [answer["reading_age_seconds"] for answer in _example_answers
+                 if "reading_age_seconds" in answer]
+_allowed_example_times = _made_up_times(_examples)
+check("-- and they hold nothing real: capacity and health hold only "
+      "numbers, booleans and null, each alert message is its key's fixed "
+      "sentence, and every time is a made-up one",
+      bool(_example_capacity_and_health) and bool(_example_alerts)
+      and bool(_example_times)
+      and all(_carries_no_text(answer)
+              for answer in _example_capacity_and_health)
+      and all(alert.get("message")
+              == status_alerts.fixed_sentence_for(alert.get("key"))
+              for alert in _example_alerts)
+      and all(example_time is None
+              or (isinstance(example_time, (int, float))
+                  and example_time in _allowed_example_times)
+              for example_time in _example_times)
+      and all(age is None or _is_whole_seconds(age, 0, 10**9)
+              for age in _example_ages),
+      (sorted(set(map(str, _example_times))), _example_ages))
 
 
 print("\n== a request through a proxy or tunnel is refused, before any "
@@ -4617,6 +4894,19 @@ try:
     status, reply = _call_no_drobo_agent("/api/status")
     check("/api/status says unreachable rather than failing",
           status == 200 and reply.get("reachable") is False, (status, reply))
+    # The real driver's unreachable path, which the simulator's
+    # stop_answering stands in for elsewhere in this suite.
+    _no_drobo_answers = {
+        path: _call_no_drobo_agent(path)[1]
+        for path in ("/api/capacity", "/api/health", "/api/alerts")}
+    check("-- and the three companion answers give no reading time while no "
+          "Drobo answers: reading_taken_at and reading_age_seconds null, "
+          "capacity's numbers zeros",
+          all(key in answer and answer[key] is None
+              for answer in _no_drobo_answers.values()
+              for key in _READING_TIME_KEYS)
+          and _no_drobo_answers["/api/capacity"].get("usable_bytes") == 0,
+          _no_drobo_answers)
 
     _resolve_count_before = len(_resolve_calls)
     check("every poll runs discovery again",
@@ -4663,6 +4953,15 @@ try:
     check("-- and the unreachable alert clears",
           _fetch_unreachable_alerts() == [],
           _fetch_unreachable_alerts())
+    _found_again_answers = {
+        path: _call_no_drobo_agent(path)[1]
+        for path in ("/api/capacity", "/api/health", "/api/alerts")}
+    check("-- and the three companion answers carry that reading's time "
+          "again",
+          all(isinstance(answer.get("reading_taken_at"), float)
+              and _is_whole_seconds(answer.get("reading_age_seconds"), 0, 5)
+              for answer in _found_again_answers.values()),
+          _found_again_answers)
     check("-- and only the fake was read",
           all(c == ("esatm.read_snapshot", "192.0.2.10")
               for c in _device_calls),

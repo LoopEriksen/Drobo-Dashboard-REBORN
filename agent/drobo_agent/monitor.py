@@ -1026,6 +1026,86 @@ class Monitor:
         with self._lock:
             return [alert.to_dict() for alert in self.alerts.values()]
 
+    # -- the three answers a companion reads (both ports) --------------
+
+    def capacity_answer(self) -> dict:
+        """
+        GET /api/capacity, on the agent's own port and on the status
+        listener alike. One place builds what both ports serve, so the
+        numbers and the time of their reading come from one hold of the
+        lock and a poll can never land between them. Before the first
+        reading it is {}, which docs/companion-services.md has always
+        promised.
+        """
+        with self._lock:
+            if self.latest is None:
+                return {}
+            answer = self.latest.capacity.to_dict()
+            answer.update(self._reading_time_keys())
+            return answer
+
+    def health_answer(self) -> dict:
+        """
+        GET /api/health on both ports: the pack's health values and the
+        time of their reading, from one hold of the lock, as
+        capacity_answer. {} before the first reading.
+        """
+        with self._lock:
+            if self.latest is None:
+                return {}
+            answer = self.latest.pack_health.to_dict()
+            answer.update(self._reading_time_keys())
+            return answer
+
+    def alerts_answer(self, include_cleared: bool) -> dict:
+        """
+        GET /api/alerts on both ports: the standing alerts, or every one
+        since the agent started when `include_cleared` (?all=1), with
+        the time of the reading they were last checked against. Each
+        message is the owner's own text here; each port puts the fixed
+        sentences in its place for a status token (status_alerts.py).
+        """
+        with self._lock:
+            answer = {"alerts": [alert.to_dict()
+                                 for alert in self.alerts.values()
+                                 if include_cleared or alert.active]}
+            answer.update(self._reading_time_keys())
+            return answer
+
+    def _reading_time_keys(self) -> dict:
+        """
+        reading_taken_at and reading_age_seconds for the three companion
+        answers; the caller holds the lock. Until 2026-12-19 none of the
+        three said when its reading was taken, so a companion could not
+        tell a fresh reading from one the agent had stopped renewing.
+
+        Absent before the first reading, so {} stays {} as the page has
+        always said. Both null when the latest poll could not reach the
+        Drobo: the zeros served then are a Snapshot nobody filled in,
+        not a reading, and a time beside them would make a
+        relayout_count of 0 look like a fresh "not rebuilding".
+
+        The age is worked out here, on the agent's clock, because a
+        companion on another machine cannot trust its own clock against
+        this one. It is the wall clock, as taken_at is: a monotonic
+        clock stops while the PC is suspended on Linux, and would
+        understate exactly the stale reading this key exists to catch.
+        It is null when negative: the clock was set back after the
+        reading, so its true age cannot be told, and 0 would claim a
+        fresh reading. Whole seconds rounded down, as /api/ping's
+        uptime_seconds is.
+        """
+        if self.latest is None:
+            return {}
+        if not self.latest.reachable:
+            return {"reading_taken_at": None, "reading_age_seconds": None}
+        age_seconds = time.time() - self.latest.taken_at
+        if age_seconds < 0:
+            return {"reading_taken_at": self.latest.taken_at,
+                    "reading_age_seconds": None}
+        return {"reading_taken_at": self.latest.taken_at,
+                "reading_age_seconds": int(age_seconds)}
+
     def history_points(self, max_points: int = 720) -> list[dict]:
         """Trimmed history for graphing --
         just the numbers, not whole snapshots.

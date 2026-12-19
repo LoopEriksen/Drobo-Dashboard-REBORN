@@ -52,6 +52,7 @@ from .models import (
     DriveSlot,
     EventLogEntry,
     FanInfo,
+    PackHealth,
     PerformanceInfo,
     PowerInfo,
     Snapshot,
@@ -460,6 +461,9 @@ class MockDriver(DroboDriver):
     without touching real hardware:
         driver.fail_bay(3)      # simulate a drive failure
         driver.pull_bay(3)      # simulate someone yanking a drive
+        driver.start_relayout() # the pack starts rebuilding
+        driver.fill_pack(90)    # the pack is 90% full
+        driver.stop_answering() # the Drobo stops answering at all
         driver.fail_write(WRITE_FAULT_HANGS_UP)
                                 # applied, never acknowledged
         driver.reset()          # back to healthy
@@ -520,6 +524,12 @@ class MockDriver(DroboDriver):
         self._battery_charge_baseline_pct = 97.0
         self._fan_rpm_baseline = 2350
         self._power_override: str | None = None
+        # Above zero while the simulated pack re-lays out its data.
+        self._relayout_count = 0
+        # A whole percent the pack is held at, or None to let it creep.
+        self._used_percent_override: int | None = None
+        # True while every reading fails, as a Drobo that is off does.
+        self._not_answering = False
         self._event_log: deque[EventLogEntry] = deque(
             maxlen=self._EVENT_LOG_MAX_ENTRIES)
         self._record_event(SEVERITY_INFO, "Drobo started up (mock driver)")
@@ -1386,6 +1396,47 @@ class MockDriver(DroboDriver):
             self._record_event(self._severity_for_injected_state(state),
                                f"PSU reports {state} (mock driver)")
 
+    def start_relayout(self) -> None:
+        """
+        Simulate a pack re-laying out its data, as after a drive
+        change: relayout_count reads 1. No real 5N has yet shown a
+        relayout through that field, so the simulator is the one place
+        the relayout alert, and a companion's pause on it, can be seen.
+        Sticky until reset().
+        """
+        with self._lock:
+            self._relayout_count = 1
+            self._record_event(SEVERITY_INFO,
+                               "Relayout started (mock driver)")
+
+    def fill_pack(self, used_percent: int) -> None:
+        """
+        Hold the simulated pack at `used_percent` of its usable space,
+        a whole number from 0 to 100, so the capacity alerts can be
+        seen without waiting years for a pack that grows 2 MB a poll. A
+        whole percent keeps the bytes exact integers. Sticky until
+        reset(); the growth goes on underneath, and shows again after
+        it.
+        """
+        if (isinstance(used_percent, bool)
+                or not isinstance(used_percent, int)
+                or not 0 <= used_percent <= 100):
+            raise ValueError(
+                f"fill_pack takes a whole percent from 0 to 100, not "
+                f"{used_percent!r}")
+        with self._lock:
+            self._used_percent_override = used_percent
+
+    def stop_answering(self) -> None:
+        """
+        Make every reading fail, as a Drobo that is switched off,
+        unplugged, or on a network this PC has left does, so the
+        monitor's real unreachable path can be seen. Sticky until
+        reset().
+        """
+        with self._lock:
+            self._not_answering = True
+
     @staticmethod
     def _severity_for_injected_state(state: str) -> str:
         """
@@ -1424,14 +1475,18 @@ class MockDriver(DroboDriver):
                 f"config writes will now end as {write_fault!r} (mock driver)")
 
     def reset(self) -> None:
-        """Clear every injected fault -- bays, battery, PSU and write
-        ending -- and go back to a healthy device. Only the faults:
-        the event log, the simulated configuration and the Identify
-        counters are left as they are."""
+        """Clear every injected fault -- bays, battery, PSU, relayout,
+        fill level, not answering and write ending -- and go back to a
+        healthy device. Only the faults: the event log, the simulated
+        configuration and the Identify counters are left as they
+        are."""
         with self._lock:
             self._bay_state_overrides.clear()
             self._battery_override = None
             self._power_override = None
+            self._relayout_count = 0
+            self._used_percent_override = None
+            self._not_answering = False
             self._write_fault = WRITE_FAULT_NONE
 
     # -- driver interface ----------------------------------------------
@@ -1444,9 +1499,14 @@ class MockDriver(DroboDriver):
 
         The random draws happen in one fixed order -- drive
         temperatures bay by bay, then battery, fan and performance --
-        under the lock, so a poll is one consistent reading.
+        under the lock, so a poll is one consistent reading. A Drobo
+        that is not answering (stop_answering) fails before any of
+        them, so a refused poll neither draws nor grows the pack.
         """
         with self._lock:
+            if self._not_answering:
+                raise OSError(
+                    "the simulated Drobo is not answering (mock driver)")
             elapsed_seconds = time.time() - self._started_at
             # Creep usage upward slowly so the capacity graph has
             # something to draw, and wobble temperatures on a slow sine
@@ -1465,14 +1525,7 @@ class MockDriver(DroboDriver):
             return Snapshot(
                 reachable=True,
                 source=self.name,
-                device=DeviceInfo(
-                    name="MockDrobo",
-                    model="Drobo 5N",
-                    serial="MOCK-5N-0001",
-                    firmware="4.2.2",
-                    ip="127.0.0.1",
-                    uptime_seconds=int(elapsed_seconds),
-                ),
+                device=self._simulated_device_info(elapsed_seconds),
                 capacity=capacity,
                 drives=drives,
                 volumes=self._simulated_volumes(capacity.used_bytes),
@@ -1482,7 +1535,21 @@ class MockDriver(DroboDriver):
                 power=power,
                 performance=performance,
                 event_log=list(self._event_log),
+                pack_health=PackHealth(relayout_count=self._relayout_count),
             )
+
+    def _simulated_device_info(self, elapsed_seconds: float) -> DeviceInfo:
+        """The simulated chassis: a fixed identity, made up so that
+        nothing real is ever shown, and its uptime since the driver
+        was built."""
+        return DeviceInfo(
+            name="MockDrobo",
+            model="Drobo 5N",
+            serial="MOCK-5N-0001",
+            firmware="4.2.2",
+            ip="127.0.0.1",
+            uptime_seconds=int(elapsed_seconds),
+        )
 
     def _simulate_drive_slot(self, bay_spec: dict,
                              elapsed_seconds: float) -> DriveSlot:
@@ -1532,7 +1599,8 @@ class MockDriver(DroboDriver):
 
         A failed drive still counts towards raw capacity (it is in the
         chassis) but not towards usable, so a failure also shows as
-        lost usable space.
+        lost usable space. A fill level set with fill_pack() takes the
+        creep's place while it stands; the creep goes on underneath.
         """
         raw_bytes = sum(drive.capacity_bytes for drive in drives
                         if drive.present)
@@ -1545,6 +1613,8 @@ class MockDriver(DroboDriver):
             default=0)
         usable_bytes = max(healthy_raw_bytes - largest_drive_bytes, 0)
         used_bytes = min(self._used_bytes, usable_bytes)
+        if self._used_percent_override is not None:
+            used_bytes = usable_bytes * self._used_percent_override // 100
         return Capacity(
             raw_bytes=raw_bytes,
             usable_bytes=usable_bytes,

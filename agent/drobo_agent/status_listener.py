@@ -1079,26 +1079,25 @@ class _StatusListenerHandler(http.server.BaseHTTPRequestHandler):
     def _serve_route(self) -> None:
         """
         The three reads, from the monitor's last poll, in memory: the
-        same reads as the main port's handlers. Alerts always carry
-        fixed sentences here (status_alerts.py). A target that is no
-        URL never gets here: _refusal_before_token refused it.
+        same Monitor answers the main port's handlers serve, reading
+        times included. Alerts always carry fixed sentences here
+        (status_alerts.py). A target that is no URL never gets here:
+        _refusal_before_token refused it.
         """
         path, query_params = self._split_target()
         monitor = self.server.monitor
         if path == "/api/capacity":
-            return self._send_json(
-                monitor.snapshot_dict().get("capacity", {}))
+            return self._send_json(monitor.capacity_answer())
         if path == "/api/health":
-            return self._send_json(
-                monitor.snapshot_dict().get("pack_health", {}))
+            return self._send_json(monitor.health_answer())
         if path == "/api/alerts":
             # The main port's rule for ?all= (api._serve_alerts).
             want_all = ((query_params.get("all") or ["0"])[0]
                         not in ("0", "", "false"))
-            alerts = (monitor.all_alerts() if want_all
-                      else monitor.active_alerts())
-            return self._send_json(
-                {"alerts": status_alerts.with_fixed_sentences(alerts)})
+            answer = monitor.alerts_answer(include_cleared=want_all)
+            answer["alerts"] = status_alerts.with_fixed_sentences(
+                answer["alerts"])
+            return self._send_json(answer)
         return self._send_json({"error": ROUTE_NOT_SERVED_MESSAGE}, 404)
 
     def _answer_other_method(self) -> None:

@@ -2118,6 +2118,67 @@ as the companion page's first change since the two began working
 together. The dated entries above, and the changelog's older ones, keep
 the name they were written with.
 
+## When a reading was taken, and what each state looks like (2026-12-19)
+
+The photo project's session asked for two read-only additions to what a
+companion reads, and the maintainer approved them: the time of the
+reading behind each answer, and example answers to build and test
+against without a Drobo. The gap was real. None of the three answers
+said when its reading was taken, and the companion page pointed at an
+alert's `last_seen`, which says nothing when no alert stands. Worse, the
+zeros the agent serves while the Drobo is unreachable look like a
+reading to anything that does not also check for the `unreachable`
+alert: a `relayout_count` of 0 reads as "not rebuilding".
+
+So `/api/capacity`, `/api/health` and `/api/alerts` now end with
+`reading_taken_at` and `reading_age_seconds`, and the design was
+reviewed before it was built (ten corrections, all taken). Both are
+`null` while the Drobo is unreachable, because the zeros then are a
+reading nobody filled in. Both are absent before the first reading, so
+`{}` stays `{}` as the page has always said, and "no poll yet" can be
+told from "the last poll failed". The age is worked out by the agent,
+because a companion on another machine cannot trust its own clock
+against the agent's; it uses the wall clock, as the reading's own time
+does, because a monotonic clock stops while a Linux PC is suspended and
+would understate exactly the stale reading the key exists to catch; it
+is whole seconds rounded down, as `/api/ping`'s `uptime_seconds` is; and
+it is `null` when negative, since a clock set back after the reading
+leaves its true age unknown and 0 would claim a fresh one. Each answer
+and its time are built under one hold of the monitor's lock, in three
+new Monitor methods both ports call, so a poll can never land between
+them and the two ports cannot drift apart. The page now treats a missing
+or `null` time, or an age over 120 seconds (twice `poll_seconds` when
+the owner raised it above 60), as unknown, and warns that an alert's
+times can be a little later than the reading's on a real 5N, since its
+command-port top-ups run after the status greeting is stamped.
+
+The examples are `docs/companion-services-examples.json`, ten states made
+by `tools/companion_examples.py` from the simulator. Six of them were
+out of the simulator's reach, so it gained three faults, each cleared
+by its reset: a relayout, a fill level held at a whole percent, and not
+answering at all, which fails before any random draw or growth so that a
+refused poll changes nothing. Every time in the answers is stamped during
+a poll by the Snapshot and Alert default factories, which captured
+`time.time` when their classes were defined, so no injected clock could
+reach them; the tool instead maps each real time to the poll whose real
+span holds it and gives each poll a made-up time, which keeps which poll
+raised, last saw or cleared each alert. Each state is read from the
+agent's own port and from the status listener, and a difference is
+refused, not written. `test_agent.py` runs the tool's check in a process
+of its own, because `build_http_server` fills one handler class per
+process and building the tool's agents inside the suite would have
+swapped the suite's monitor under every later check; it also pins the
+page's state table to the file and the page's keys to the examples.
+
+What is proven: the keys and the examples, on this PC's loopback
+addresses against the simulator, on both ports and in every state
+(`test_agent.py` 530 checks to 543, `test_drivers.py` 147 to 152), and
+the real driver's unreachable path and its recovery once, with discovery
+made to find nothing and then a faked greeting. What is not: no real
+Drobo has given either key, and no real companion has read them or the
+examples. Both were announced to the photo project's session with their
+commit once it was on `main`, as the two projects agreed.
+
 ## The principles that emerged
 
 None of these were written down first. Each was learned.

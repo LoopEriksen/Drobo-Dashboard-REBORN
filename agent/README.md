@@ -104,10 +104,15 @@ py tests/test_agent.py
 
 Starts a real agent on port 7431 of this PC (a fixed port, so run one copy
 of the tests at a time), exercises every endpoint, checks the answers, and
-stops the agent again. Right after its status-token checks it refuses
-requests a proxy or tunnel relayed on every route in the agent's route
-tables, the open routes and a path with no route, by every method the agent
-has a handler for, closing the connection so that a request hidden in a
+stops the agent again. Right after its status-token checks it checks the
+time the three companion answers give for their reading, before the first
+reading, after one, while the Drobo cannot be reached and once it answers
+again, and runs `tools/companion_examples.py`, which reads those answers in
+ten simulated states on both ports and compares them with
+`docs/companion-services-examples.json`; then it refuses requests a proxy
+or tunnel relayed on every route in the agent's route tables, the open
+routes and a path with no route, by every method the agent has a handler
+for, closing the connection so that a request hidden in a
 refused one's body is never read, and refuses header blocks that hide a
 header and request targets that are no URL. Then, on port 7432, it starts
 the real Drobo driver with discovery made to find nothing, and checks the
@@ -127,7 +132,7 @@ refused setting or a port in use reported in the state
 `GET /api/status-tokens` gives, a status read answered while the main port
 logs a 60,000-character query, a token in a request line kept off its
 console wherever it sits, and the listener serving on when its console
-note about a refused client cannot be printed. 530 checks as of 2026-12-10
+note about a refused client cannot be printed. 543 checks as of 2026-12-19
 (the number grows with the API; to count it yourself in PowerShell:
 `(py tests\test_agent.py | Select-String -SimpleMatch "  PASS ").Count`, or in
 Git Bash: `py tests/test_agent.py | grep -c "  PASS "`), no hardware needed.
@@ -222,9 +227,9 @@ is kept current; `../docs/capabilities.md` maps each to its status.
 | GET | `/api/status` | Everything: device, capacity, drives, overall state |
 | GET | `/api/device` | Identity and firmware |
 | GET | `/api/drives` | Per-bay detail |
-| GET | `/api/capacity` | *Status.* Capacity numbers, including `used_fraction` |
-| GET | `/api/health` | *Status.* Pack health: relayout and double-degraded counts, the Drobo's own capacity levels, raw status codes |
-| GET | `/api/alerts?all=1` | *Status.* Active alerts, or the full history |
+| GET | `/api/capacity` | *Status.* Capacity numbers, including `used_fraction`, and when they were read (`reading_taken_at`, `reading_age_seconds`) |
+| GET | `/api/health` | *Status.* Pack health: relayout and double-degraded counts, the Drobo's own capacity levels, raw status codes, and when they were read (`reading_taken_at`, `reading_age_seconds`) |
+| GET | `/api/alerts?all=1` | *Status.* Active alerts, or the full history, with when the Drobo was last read |
 | GET | `/api/history?limit=N` | Trimmed series for graphing |
 | POST | `/api/drobo/select` | `{"host": H, "esa_id": S}` (`esa_id` optional): watch the Drobo at H from now on, with no restart, and keep it in `config.json` (`manual_discovery_ips` or `host`, and `expected_esa_id`). It reads H's status greeting first — no login, nothing that changes the Drobo — and refuses, changing nothing, when nothing answers (502), when the serial is not S, or when S is left out and the Drobo is not the one this agent is paired with (409); a body that is not an address is a 400. Choosing the Drobo already being read, and answering, changes nothing and leaves `config.json` as it is (`"already_watching": true`), so the app's reconnect at every launch never rewrites it. Switching to a different Drobo forgets the previous one's alerts and graph without sending them as resolved. What the app's and the browser's address boxes call. Every route that changes a Drobo (listed in `api.py`) takes an optional `esa_id` too, the serial of the Drobo the change was made against, and refuses the change (409, `"reason": "another_drobo"`, nothing sent) when the agent now watches another; `/api/shares` says which Drobo its list is from in its own `esa_id` |
 | GET | `/api/netcheck?host=` | Whether this PC is even on the Drobo's network — the usual reason one "vanishes". `/api/status` already carries this as `network_hint`; this is for a device picker with an address and no snapshot. |
